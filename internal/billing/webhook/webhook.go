@@ -127,13 +127,42 @@ func (h *Handler) recordEvent(event stripe.Event, success bool) error {
 		return err
 	}
 
+	// Convert Stripe's Unix timestamp to time.Time
+	eventCreatedAt := time.Unix(event.Created, 0)
+
 	_, err = h.db.Exec(
-		`INSERT INTO stripe_events (event_id, event_type, payload_json, processed_at, success)
-		 VALUES ($1, $2, $3, NOW(), $4)
+		`INSERT INTO stripe_events (event_id, event_type, payload_json, event_created_at, processed_at, success)
+		 VALUES ($1, $2, $3, $4, NOW(), $5)
 		 ON CONFLICT (event_id) DO NOTHING`,
-		event.ID, event.Type, payload, success,
+		event.ID, event.Type, payload, eventCreatedAt, success,
 	)
 	return err
+}
+
+// isEventOutOfOrder checks if the incoming event is older than the latest
+// already-processed event for the same customer.
+// Returns true if the event should be skipped (out of order).
+func (h *Handler) isEventOutOfOrder(customerID string, eventCreatedAt time.Time) (bool, error) {
+	var latestCreatedAt sql.NullTime
+	err := h.db.QueryRow(`
+		SELECT MAX(event_created_at)
+		FROM stripe_events
+		WHERE payload_json->'data'->'object'->>'customer' = $1
+		  AND event_created_at IS NOT NULL
+		  AND success = true
+	`, customerID).Scan(&latestCreatedAt)
+
+	if err != nil {
+		return false, err
+	}
+
+	// If no previous events for this customer, not out of order
+	if !latestCreatedAt.Valid {
+		return false, nil
+	}
+
+	// If the new event is older than the latest processed event, it's out of order
+	return eventCreatedAt.Before(latestCreatedAt.Time), nil
 }
 
 func (h *Handler) handleCheckoutSessionCompleted(event stripe.Event) error {
@@ -199,6 +228,21 @@ func (h *Handler) handleInvoicePaymentSucceeded(event stripe.Event) error {
 	}
 
 	customerID := invoice.Customer.ID
+	eventCreatedAt := time.Unix(event.Created, 0)
+
+	// Check for out-of-order event
+	if h.db != nil {
+		outOfOrder, err := h.isEventOutOfOrder(customerID, eventCreatedAt)
+		if err != nil {
+			h.logger.Error("failed to check event order", "error", err, "customer", customerID)
+			return err
+		}
+		if outOfOrder {
+			h.logger.Info("skipping out-of-order invoice.payment_succeeded", "customer", customerID, "event_created_at", eventCreatedAt)
+			return nil
+		}
+	}
+
 	periodEnd := time.Unix(invoice.PeriodEnd, 0)
 
 	_, err := h.db.Exec(
@@ -223,6 +267,20 @@ func (h *Handler) handleInvoicePaymentFailed(event stripe.Event) error {
 	}
 
 	customerID := invoice.Customer.ID
+	eventCreatedAt := time.Unix(event.Created, 0)
+
+	// Check for out-of-order event
+	if h.db != nil {
+		outOfOrder, err := h.isEventOutOfOrder(customerID, eventCreatedAt)
+		if err != nil {
+			h.logger.Error("failed to check event order", "error", err, "customer", customerID)
+			return err
+		}
+		if outOfOrder {
+			h.logger.Info("skipping out-of-order invoice.payment_failed", "customer", customerID, "event_created_at", eventCreatedAt)
+			return nil
+		}
+	}
 
 	_, err := h.db.Exec(
 		`UPDATE users

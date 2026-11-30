@@ -15,3 +15,5 @@ coverage.out
 .idea/
 .DS_Store.claude/settings.local.json
 .claude/
+*.test
+*.test
