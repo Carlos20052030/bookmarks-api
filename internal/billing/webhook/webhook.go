@@ -15,8 +15,139 @@ import (
 	"github.com/stripe/stripe-go/v79/webhook"
 )
 
+// WebhookStore defines the storage operations needed by the webhook handler.
+// This interface allows using different database implementations (PostgreSQL for production, SQLite for tests).
+type WebhookStore interface {
+	// IsEventProcessed checks if an event has already been processed.
+	IsEventProcessed(eventID string) (bool, error)
+	// RecordEvent records an event in the audit log.
+	RecordEvent(event stripe.Event, success bool) error
+	// IsEventOutOfOrder checks if an incoming event is older than the latest
+	// already-processed event for the same customer.
+	IsEventOutOfOrder(customerID string, eventCreatedAt time.Time) (bool, error)
+	// UpdateUserPlan updates the user's plan and subscription status.
+	UpdateUserPlan(userID string, plan, subscriptionStatus, stripeCustomerID string, periodEnd time.Time) (int64, error)
+	// UpdateUserSubscriptionStatus updates the user's subscription status and period end.
+	UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time) error
+	// UpdateUserSubscriptionStatusOnly updates only the subscription status.
+	UpdateUserSubscriptionStatusOnly(customerID, subscriptionStatus string) error
+	// UpdateUserToFree updates the user to free plan and cancels subscription.
+	UpdateUserToFree(customerID string) error
+	// UpdateUserToCanceled updates the user's subscription status to canceled.
+	UpdateUserToCanceled(customerID string) error
+}
+
+// PostgresStore implements WebhookStore for PostgreSQL.
+type PostgresStore struct {
+	db *sql.DB
+}
+
+func NewPostgresStore(db *sql.DB) *PostgresStore {
+	return &PostgresStore{db: db}
+}
+
+func (s *PostgresStore) IsEventProcessed(eventID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(
+		"SELECT EXISTS(SELECT 1 FROM stripe_events WHERE event_id = $1)",
+		eventID,
+	).Scan(&exists)
+	return exists, err
+}
+
+func (s *PostgresStore) RecordEvent(event stripe.Event, success bool) error {
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+
+	eventCreatedAt := time.Unix(event.Created, 0)
+
+	_, err = s.db.Exec(
+		`INSERT INTO stripe_events (event_id, event_type, payload_json, event_created_at, processed_at, success)
+		 VALUES ($1, $2, $3, $4, NOW(), $5)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		event.ID, event.Type, payload, eventCreatedAt, success,
+	)
+	return err
+}
+
+func (s *PostgresStore) IsEventOutOfOrder(customerID string, eventCreatedAt time.Time) (bool, error) {
+	var latestCreatedAt sql.NullTime
+	err := s.db.QueryRow(`
+		SELECT MAX(event_created_at)
+		FROM stripe_events
+		WHERE payload_json->'data'->'object'->>'customer' = $1
+		  AND event_created_at IS NOT NULL
+		  AND success = true
+	`, customerID).Scan(&latestCreatedAt)
+
+	if err != nil {
+		return false, err
+	}
+
+	if !latestCreatedAt.Valid {
+		return false, nil
+	}
+
+	return eventCreatedAt.Before(latestCreatedAt.Time), nil
+}
+
+func (s *PostgresStore) UpdateUserPlan(userID, plan, subscriptionStatus, stripeCustomerID string, periodEnd time.Time) (int64, error) {
+	result, err := s.db.Exec(
+		`UPDATE users
+		 SET plan = $1, subscription_status = $2, stripe_customer_id = $3, current_period_end = $4
+		 WHERE id = $5`,
+		plan, subscriptionStatus, stripeCustomerID, periodEnd, userID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (s *PostgresStore) UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time) error {
+	_, err := s.db.Exec(
+		`UPDATE users
+		 SET subscription_status = $1, current_period_end = $2
+		 WHERE stripe_customer_id = $3`,
+		subscriptionStatus, periodEnd, customerID,
+	)
+	return err
+}
+
+func (s *PostgresStore) UpdateUserSubscriptionStatusOnly(customerID, subscriptionStatus string) error {
+	_, err := s.db.Exec(
+		`UPDATE users
+		 SET subscription_status = $1
+		 WHERE stripe_customer_id = $2`,
+		subscriptionStatus, customerID,
+	)
+	return err
+}
+
+func (s *PostgresStore) UpdateUserToFree(customerID string) error {
+	_, err := s.db.Exec(
+		`UPDATE users
+		 SET plan = $1, subscription_status = $2, current_period_end = NULL
+		 WHERE stripe_customer_id = $3`,
+		domain.PlanFree.String(), domain.SubscriptionStatusCanceled.String(), customerID,
+	)
+	return err
+}
+
+func (s *PostgresStore) UpdateUserToCanceled(customerID string) error {
+	_, err := s.db.Exec(
+		`UPDATE users
+		 SET subscription_status = $1
+		 WHERE stripe_customer_id = $2`,
+		domain.SubscriptionStatusCanceled.String(), customerID,
+	)
+	return err
+}
+
 type Handler struct {
-	db        *sql.DB
+	store     WebhookStore
 	secret    string
 	logger    *slog.Logger
 }
@@ -27,7 +158,20 @@ func NewHandler(db *sql.DB) *Handler {
 		slog.Warn("STRIPE_WEBHOOK_SECRET not set, webhook verification will fail")
 	}
 	return &Handler{
-		db:     db,
+		store:     NewPostgresStore(db),
+		secret:    secret,
+		logger:    slog.Default().With("component", "stripe-webhook"),
+	}
+}
+
+// NewHandlerWithStore creates a handler with a custom store (useful for testing).
+func NewHandlerWithStore(store WebhookStore) *Handler {
+	secret := os.Getenv("STRIPE_WEBHOOK_SECRET")
+	if secret == "" {
+		slog.Warn("STRIPE_WEBHOOK_SECRET not set, webhook verification will fail")
+	}
+	return &Handler{
+		store:  store,
 		secret: secret,
 		logger: slog.Default().With("component", "stripe-webhook"),
 	}
@@ -66,8 +210,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Idempotency check - see if event already processed
-	if h.db != nil {
-		processed, err := h.isEventProcessed(event.ID)
+	if h.store != nil {
+		processed, err := h.store.IsEventProcessed(event.ID)
 		if err != nil {
 			h.logger.Error("failed to check event idempotency", "error", err, "event_id", event.ID)
 			http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -96,8 +240,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Record event in audit log
-	if h.db != nil {
-		if err := h.recordEvent(event, processErr == nil); err != nil {
+	if h.store != nil {
+		if err := h.store.RecordEvent(event, processErr == nil); err != nil {
 			h.logger.Error("failed to record event", "error", err, "event_id", event.ID)
 			// Don't return error to Stripe - we processed it
 		}
@@ -110,59 +254,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) isEventProcessed(eventID string) (bool, error) {
-	var exists bool
-	err := h.db.QueryRow(
-		"SELECT EXISTS(SELECT 1 FROM stripe_events WHERE event_id = $1)",
-		eventID,
-	).Scan(&exists)
-	return exists, err
-}
-
-func (h *Handler) recordEvent(event stripe.Event, success bool) error {
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
-
-	// Convert Stripe's Unix timestamp to time.Time
-	eventCreatedAt := time.Unix(event.Created, 0)
-
-	_, err = h.db.Exec(
-		`INSERT INTO stripe_events (event_id, event_type, payload_json, event_created_at, processed_at, success)
-		 VALUES ($1, $2, $3, $4, NOW(), $5)
-		 ON CONFLICT (event_id) DO NOTHING`,
-		event.ID, event.Type, payload, eventCreatedAt, success,
-	)
-	return err
-}
-
-// isEventOutOfOrder checks if the incoming event is older than the latest
-// already-processed event for the same customer.
-// Returns true if the event should be skipped (out of order).
-func (h *Handler) isEventOutOfOrder(customerID string, eventCreatedAt time.Time) (bool, error) {
-	var latestCreatedAt sql.NullTime
-	err := h.db.QueryRow(`
-		SELECT MAX(event_created_at)
-		FROM stripe_events
-		WHERE payload_json->'data'->'object'->>'customer' = $1
-		  AND event_created_at IS NOT NULL
-		  AND success = true
-	`, customerID).Scan(&latestCreatedAt)
-
-	if err != nil {
-		return false, err
-	}
-
-	// If no previous events for this customer, not out of order
-	if !latestCreatedAt.Valid {
-		return false, nil
-	}
-
-	// If the new event is older than the latest processed event, it's out of order
-	return eventCreatedAt.Before(latestCreatedAt.Time), nil
 }
 
 func (h *Handler) handleCheckoutSessionCompleted(event stripe.Event) error {
@@ -195,19 +286,18 @@ func (h *Handler) handleCheckoutSessionCompleted(event stripe.Event) error {
 	periodEnd := time.Unix(sub.CurrentPeriodEnd, 0)
 
 	// Update user by ID (from ClientReferenceID)
-	result, err := h.db.Exec(
-		`UPDATE users
-		 SET plan = $1, subscription_status = $2, stripe_customer_id = $3, current_period_end = $4
-		 WHERE id = $5`,
-		domain.PlanPro.String(), domain.SubscriptionStatusActive.String(), customerID, periodEnd, userID,
+	rowsAffected, err := h.store.UpdateUserPlan(
+		userID,
+		domain.PlanPro.String(),
+		domain.SubscriptionStatusActive.String(),
+		customerID,
+		periodEnd,
 	)
-
 	if err != nil {
 		h.logger.Error("checkout.session.completed: failed to update user", "error", err, "user_id", userID, "customer", customerID)
 		return err
 	}
 
-	rowsAffected, _ := result.RowsAffected()
 	if rowsAffected == 0 {
 		h.logger.Warn("checkout.session.completed: no user found with ID", "user_id", userID)
 		return nil
@@ -231,8 +321,8 @@ func (h *Handler) handleInvoicePaymentSucceeded(event stripe.Event) error {
 	eventCreatedAt := time.Unix(event.Created, 0)
 
 	// Check for out-of-order event
-	if h.db != nil {
-		outOfOrder, err := h.isEventOutOfOrder(customerID, eventCreatedAt)
+	if h.store != nil {
+		outOfOrder, err := h.store.IsEventOutOfOrder(customerID, eventCreatedAt)
 		if err != nil {
 			h.logger.Error("failed to check event order", "error", err, "customer", customerID)
 			return err
@@ -245,12 +335,7 @@ func (h *Handler) handleInvoicePaymentSucceeded(event stripe.Event) error {
 
 	periodEnd := time.Unix(invoice.PeriodEnd, 0)
 
-	_, err := h.db.Exec(
-		`UPDATE users
-		 SET subscription_status = $1, current_period_end = $2
-		 WHERE stripe_customer_id = $3`,
-		domain.SubscriptionStatusActive.String(), periodEnd, customerID,
-	)
+	err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd)
 
 	h.logger.Info("invoice payment succeeded", "customer", customerID, "period_end", periodEnd)
 	return err
@@ -270,8 +355,8 @@ func (h *Handler) handleInvoicePaymentFailed(event stripe.Event) error {
 	eventCreatedAt := time.Unix(event.Created, 0)
 
 	// Check for out-of-order event
-	if h.db != nil {
-		outOfOrder, err := h.isEventOutOfOrder(customerID, eventCreatedAt)
+	if h.store != nil {
+		outOfOrder, err := h.store.IsEventOutOfOrder(customerID, eventCreatedAt)
 		if err != nil {
 			h.logger.Error("failed to check event order", "error", err, "customer", customerID)
 			return err
@@ -282,12 +367,7 @@ func (h *Handler) handleInvoicePaymentFailed(event stripe.Event) error {
 		}
 	}
 
-	_, err := h.db.Exec(
-		`UPDATE users
-		 SET subscription_status = $1
-		 WHERE stripe_customer_id = $2`,
-		domain.SubscriptionStatusPastDue.String(), customerID,
-	)
+	err := h.store.UpdateUserSubscriptionStatusOnly(customerID, domain.SubscriptionStatusPastDue.String())
 
 	h.logger.Info("invoice payment failed", "customer", customerID, "attempt", invoice.AttemptCount)
 	return err
@@ -308,22 +388,12 @@ func (h *Handler) handleCustomerSubscriptionDeleted(event stripe.Event) error {
 	// Check if cancel_at_period_end
 	if subscription.CancelAtPeriodEnd {
 		// Keep active until period end - status stays active, but mark canceled
-		_, err := h.db.Exec(
-			`UPDATE users
-			 SET subscription_status = $1
-			 WHERE stripe_customer_id = $2`,
-			domain.SubscriptionStatusCanceled.String(), customerID,
-		)
+		err := h.store.UpdateUserToCanceled(customerID)
 		return err
 	}
 
 	// Immediate cancellation - downgrade to free
-	_, err := h.db.Exec(
-		`UPDATE users
-		 SET plan = $1, subscription_status = $2, current_period_end = NULL
-		 WHERE stripe_customer_id = $3`,
-		domain.PlanFree.String(), domain.SubscriptionStatusCanceled.String(), customerID,
-	)
+	err := h.store.UpdateUserToFree(customerID)
 
 	h.logger.Info("subscription deleted", "customer", customerID, "cancel_at_period_end", subscription.CancelAtPeriodEnd)
 	return err
