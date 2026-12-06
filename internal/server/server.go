@@ -53,7 +53,7 @@ func New(
 ) *Server {
 	mux := http.NewServeMux()
 	requireAuth := middleware.Auth(jwtSecret, logger)
-	requireAPIKey := middleware.APIKeyAuth(store, logger)
+	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, store, logger)
 
 	// Rate limit per IP (normalized to /64 for IPv6) and per email.
 	// Both layers must pass. IP blocks network-level abuse; the email
@@ -84,19 +84,19 @@ func New(
 	rateLimitContactIP := middleware.RateLimit(registerLimiter, middleware.IPKey)
 	mux.Handle("POST /contact", rateLimitContactIP(http.HandlerFunc(contactH.Contact)))
 
-	// Protected: bookmarks.
-	mux.Handle("POST /bookmarks", requireAuth(http.HandlerFunc(bookmarkH.Create)))
-	mux.Handle("GET /bookmarks", requireAuth(http.HandlerFunc(bookmarkH.List)))
-	mux.Handle("GET /bookmarks/{id}", requireAuth(http.HandlerFunc(bookmarkH.Get)))
-	mux.Handle("PUT /bookmarks/{id}", requireAuth(http.HandlerFunc(bookmarkH.Update)))
-	mux.Handle("DELETE /bookmarks/{id}", requireAuth(http.HandlerFunc(bookmarkH.Delete)))
-	mux.Handle("POST /bookmarks/{id}/tags/{tagID}", requireAuth(http.HandlerFunc(bookmarkH.AttachTag)))
-	mux.Handle("DELETE /bookmarks/{id}/tags/{tagID}", requireAuth(http.HandlerFunc(bookmarkH.DetachTag)))
+	// Protected: bookmarks (hybrid auth: JWT or API Key).
+	mux.Handle("POST /bookmarks", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.Create)))
+	mux.Handle("GET /bookmarks", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.List)))
+	mux.Handle("GET /bookmarks/{id}", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.Get)))
+	mux.Handle("PUT /bookmarks/{id}", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.Update)))
+	mux.Handle("DELETE /bookmarks/{id}", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.Delete)))
+	mux.Handle("POST /bookmarks/{id}/tags/{tagID}", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.AttachTag)))
+	mux.Handle("DELETE /bookmarks/{id}/tags/{tagID}", requireAuthOrAPIKey(http.HandlerFunc(bookmarkH.DetachTag)))
 
-	// Protected: tags.
-	mux.Handle("POST /tags", requireAuth(http.HandlerFunc(tagH.Create)))
-	mux.Handle("GET /tags", requireAuth(http.HandlerFunc(tagH.List)))
-	mux.Handle("DELETE /tags/{id}", requireAuth(http.HandlerFunc(tagH.Delete)))
+	// Protected: tags (hybrid auth: JWT or API Key).
+	mux.Handle("POST /tags", requireAuthOrAPIKey(http.HandlerFunc(tagH.Create)))
+	mux.Handle("GET /tags", requireAuthOrAPIKey(http.HandlerFunc(tagH.List)))
+	mux.Handle("DELETE /tags/{id}", requireAuthOrAPIKey(http.HandlerFunc(tagH.Delete)))
 
 	// Protected: API Keys (NOVAS ROTAS AQUI)
 	mux.Handle("POST /api-keys", requireAuth(http.HandlerFunc(apiKeyH.Create)))
@@ -121,8 +121,8 @@ func New(
 	// Public: Stripe webhook (no auth - Stripe doesn't send JWT)
 	mux.Handle("POST /billing/stripe-webhook", http.HandlerFunc(webhookHandler.ServeHTTP))
 
-	// Test route protected by API Key auth
-	mux.Handle("GET /api/me", requireAPIKey(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Test route protected by hybrid auth (JWT or API Key)
+	mux.Handle("GET /me", requireAuthOrAPIKey(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		userID := middleware.UserIDFromContext(r.Context())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{
