@@ -44,11 +44,11 @@ type Fetcher interface {
 type BookmarkHandler struct {
 	store      BookmarkStore
 	fetcher    Fetcher
-	dispatcher *dispatcher.Client
+	dispatcher dispatcher.Publisher
 	logger     *slog.Logger
 }
 
-func NewBookmarkHandler(store BookmarkStore, fetcher Fetcher, disp *dispatcher.Client, logger *slog.Logger) *BookmarkHandler {
+func NewBookmarkHandler(store BookmarkStore, fetcher Fetcher, disp dispatcher.Publisher, logger *slog.Logger) *BookmarkHandler {
 	return &BookmarkHandler{store: store, fetcher: fetcher, dispatcher: disp, logger: logger}
 }
 
@@ -311,6 +311,28 @@ func (h *BookmarkHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Publish bookmark.updated event
+	if h.dispatcher != nil {
+		tags, _ := h.store.ListBookmarkTags(r.Context(), userID, bm.ID)
+		tagData := make([]map[string]any, 0, len(tags))
+		for _, t := range tags {
+			tagData = append(tagData, map[string]any{"id": t.ID.String(), "name": t.Name})
+		}
+
+		h.dispatcher.Publish(dispatcher.Event{
+			ID:         uuid.New().String(),
+			Type:       "bookmark.updated",
+			UserID:     userID.String(),
+			OccurredAt: time.Now().UTC(),
+			Data: map[string]any{
+				"id":    bm.ID.String(),
+				"url":   bm.URL,
+				"title": bm.Title,
+				"tags":  tagData,
+			},
+		})
+	}
+
 	writeJSON(w, http.StatusOK, toBookmarkResponse(bm, nil))
 }
 
@@ -327,6 +349,9 @@ func (h *BookmarkHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Capture the bookmark ID before deletion for the event
+	bookmarkID := id.String()
+
 	if err := h.store.DeleteBookmark(r.Context(), userID, id); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "")
@@ -335,6 +360,19 @@ func (h *BookmarkHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		h.logger.Error("delete bookmark", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
+	}
+
+	// Publish bookmark.deleted event
+	if h.dispatcher != nil {
+		h.dispatcher.Publish(dispatcher.Event{
+			ID:         uuid.New().String(),
+			Type:       "bookmark.deleted",
+			UserID:     userID.String(),
+			OccurredAt: time.Now().UTC(),
+			Data: map[string]any{
+				"id": bookmarkID,
+			},
+		})
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -368,6 +406,33 @@ func (h *BookmarkHandler) AttachTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Publish bookmark.tag_added event
+	if h.dispatcher != nil {
+		// Try to get the tag name for the event
+		tagName := ""
+		tags, err := h.store.ListBookmarkTags(r.Context(), userID, bookmarkID)
+		if err == nil {
+			for _, t := range tags {
+				if t.ID == tagID {
+					tagName = t.Name
+					break
+				}
+			}
+		}
+
+		h.dispatcher.Publish(dispatcher.Event{
+			ID:         uuid.New().String(),
+			Type:       "bookmark.tag_added",
+			UserID:     userID.String(),
+			OccurredAt: time.Now().UTC(),
+			Data: map[string]any{
+				"bookmark_id": bookmarkID.String(),
+				"tag_id":      tagID.String(),
+				"tag_name":    tagName,
+			},
+		})
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -397,6 +462,20 @@ func (h *BookmarkHandler) DetachTag(w http.ResponseWriter, r *http.Request) {
 		h.logger.Error("detach tag", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
+	}
+
+	// Publish bookmark.tag_removed event
+	if h.dispatcher != nil {
+		h.dispatcher.Publish(dispatcher.Event{
+			ID:         uuid.New().String(),
+			Type:       "bookmark.tag_removed",
+			UserID:     userID.String(),
+			OccurredAt: time.Now().UTC(),
+			Data: map[string]any{
+				"bookmark_id": bookmarkID.String(),
+				"tag_id":      tagID.String(),
+			},
+		})
 	}
 
 	w.WriteHeader(http.StatusNoContent)

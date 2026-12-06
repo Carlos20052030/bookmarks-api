@@ -18,6 +18,12 @@ type Event struct {
 	Data       map[string]any `json:"data"`
 }
 
+// Publisher is the interface for publishing events.
+// This allows using a fake implementation in tests.
+type Publisher interface {
+	Publish(Event)
+}
+
 // Client sends events asynchronously so the main API request is never blocked.
 type Client struct {
 	url    string
@@ -25,6 +31,9 @@ type Client struct {
 	events chan Event
 	http   *http.Client
 }
+
+// Compile-time check that Client implements Publisher.
+var _ Publisher = (*Client)(nil)
 
 // NewClient starts the background workers. Caller must call Close when shutting down.
 func NewClient(url, token string) *Client {
