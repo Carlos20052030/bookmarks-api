@@ -25,15 +25,22 @@ func NewHandler(db *sql.DB) *Handler {
 	}
 }
 
+// writeError writes a JSON error response.
+func writeError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Método não permitido", http.StatusMethodNotAllowed)
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
 	userID := middleware.UserIDFromContext(r.Context())
 	if userID == uuid.Nil {
-		http.Error(w, "Não autorizado", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
@@ -46,20 +53,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if err == sql.ErrNoRows {
 			h.logger.Warn("user not found", "user_id", userID)
-			http.Error(w, "Usuário não encontrado", http.StatusNotFound)
+			writeError(w, http.StatusNotFound, "User not found")
 			return
 		}
 		h.logger.Error("failed to query user", "error", err, "user_id", userID)
-		http.Error(w, "Erro interno", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "Internal server error")
 		return
 	}
 
 	if !customerID.Valid {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": "Nenhuma assinatura ativa encontrada. Faça o upgrade primeiro.",
-		})
+		writeError(w, http.StatusBadRequest, "No active subscription found. Please upgrade first.")
 		return
 	}
 
@@ -71,11 +74,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.logger.Error("failed to create portal session", "error", err, "customer_id", customerID.String)
-		http.Error(w, "Falha ao criar sessão do portal", http.StatusInternalServerError)
+		writeError(w, http.StatusBadGateway, "Failed to create portal session")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"url": sess.URL,
 	})

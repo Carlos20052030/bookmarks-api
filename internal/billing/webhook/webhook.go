@@ -177,9 +177,16 @@ func NewHandlerWithStore(store WebhookStore) *Handler {
 	}
 }
 
+// writeError writes a JSON error response.
+func writeError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
@@ -188,7 +195,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		h.logger.Error("failed to read body", "error", err)
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
 
@@ -196,7 +203,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sigHeader := r.Header.Get("Stripe-Signature")
 	if sigHeader == "" {
 		h.logger.Warn("missing Stripe-Signature header")
-		http.Error(w, "Missing Stripe-Signature header", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Missing Stripe-Signature header")
 		return
 	}
 
@@ -205,7 +212,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.logger.Warn("invalid Stripe signature", "error", err)
-		http.Error(w, "Invalid signature", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Invalid signature")
 		return
 	}
 
@@ -214,7 +221,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		processed, err := h.store.IsEventProcessed(event.ID)
 		if err != nil {
 			h.logger.Error("failed to check event idempotency", "error", err, "event_id", event.ID)
-			http.Error(w, "Internal error", http.StatusInternalServerError)
+			writeError(w, http.StatusInternalServerError, "Internal error")
 			return
 		}
 		if processed {
@@ -249,7 +256,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if processErr != nil {
 		h.logger.Error("failed to process event", "error", processErr, "event_id", event.ID, "type", event.Type)
-		http.Error(w, "Event processing failed", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "Event processing failed")
 		return
 	}
 
