@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -13,6 +14,11 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
 	"github.com/google/uuid"
+)
+
+const (
+	minAPIKeyNameLen = 1
+	maxAPIKeyNameLen = 100
 )
 
 type APIKeyHandler struct {
@@ -56,7 +62,7 @@ func GenerateRandomKey() (rawKey, prefix, bcryptHash string, err error) {
 func (h *APIKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.UserIDFromContext(r.Context())
 	if userID == uuid.Nil {
-		http.Error(w, "ID de usuário inválido", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
 		return
 	}
 
@@ -64,29 +70,37 @@ func (h *APIKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Corpo da requisição inválido", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid_json", "Corpo da requisição não é JSON válido")
 		return
 	}
-	if req.Name == "" {
-		req.Name = "Default Key"
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "Default Key"
+	}
+	if len(name) < minAPIKeyNameLen {
+		writeError(w, http.StatusBadRequest, "invalid_name", "Nome é obrigatório")
+		return
+	}
+	if len(name) > maxAPIKeyNameLen {
+		writeError(w, http.StatusBadRequest, "invalid_name", "Nome deve ter no máximo 100 caracteres")
+		return
 	}
 
 	rawKey, prefix, bcryptHash, err := GenerateRandomKey()
 	if err != nil {
-		http.Error(w, "Falha ao gerar chave", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
 	}
 
-	key, err := h.Store.CreateAPIKey(r.Context(), userID, req.Name, prefix, bcryptHash)
+	key, err := h.Store.CreateAPIKey(r.Context(), userID, name, prefix, bcryptHash)
 	if err != nil {
-		http.Error(w, "Falha ao criar chave", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
 	}
 
 	// Return the raw key ONLY ONCE during creation
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusCreated, map[string]any{
 		"key":        key,
 		"raw_key":    rawKey, // Client must save this
 		"created_at": time.Now(),
@@ -97,38 +111,41 @@ func (h *APIKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 func (h *APIKeyHandler) List(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.UserIDFromContext(r.Context())
 	if userID == uuid.Nil {
-		http.Error(w, "ID de usuário inválido", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
 		return
 	}
 
 	keys, err := h.Store.ListAPIKeys(r.Context(), userID)
 	if err != nil {
-		http.Error(w, "Falha ao listar chaves", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(keys)
+	writeJSON(w, http.StatusOK, keys)
 }
 
 // Revoke handles the DELETE /api-keys/{id} request.
 func (h *APIKeyHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.UserIDFromContext(r.Context())
 	if userID == uuid.Nil {
-		http.Error(w, "ID de usuário inválido", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
 		return
 	}
 
 	keyIDStr := r.PathValue("id")
 	keyID, err := uuid.Parse(keyIDStr)
 	if err != nil {
-		http.Error(w, "ID da chave inválido", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid_id", "ID da chave inválido")
 		return
 	}
 
 	err = h.Store.RevokeAPIKey(r.Context(), userID, keyID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		if err == storage.ErrNotFound {
+			writeError(w, http.StatusNotFound, "not_found", "")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
 	}
 

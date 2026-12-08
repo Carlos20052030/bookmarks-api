@@ -83,10 +83,10 @@ func normalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// validEmail is a deliberately permissive check. The authoritative
+// ValidEmail is a deliberately permissive check. The authoritative
 // validation happens when we later send a verification email; here we
 // only keep obvious garbage out of the database.
-func validEmail(email string) bool {
+func ValidEmail(email string) bool {
 	if len(email) > 254 {
 		return false
 	}
@@ -106,7 +106,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	email := normalizeEmail(req.Email)
-	if !validEmail(email) {
+	if !ValidEmail(email) {
 		writeError(w, http.StatusBadRequest, "invalid_email", "E-mail inválido")
 		return
 	}
@@ -394,7 +394,7 @@ func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	email := normalizeEmail(req.Email)
-	if !validEmail(email) {
+	if !ValidEmail(email) {
 		// Still return 200 OK to prevent email enumeration
 		writeJSON(w, http.StatusOK, map[string]string{"message": "Se o e-mail existir, enviaremos instruções para redefinir a senha"})
 		return

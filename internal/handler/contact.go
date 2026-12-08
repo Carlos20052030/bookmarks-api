@@ -10,6 +10,12 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/email"
 )
 
+const (
+	minContactNameLen    = 1
+	maxContactNameLen    = 100
+	maxContactMessageLen = 5000
+)
+
 // ContactHandler holds the dependencies for the contact endpoint.
 type ContactHandler struct {
 	emailClient *email.ResendClient
@@ -46,6 +52,21 @@ func (h *ContactHandler) Contact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(name) < minContactNameLen || len(name) > maxContactNameLen {
+		writeError(w, http.StatusBadRequest, "invalid_name", "Nome deve ter entre 1 e 100 caracteres")
+		return
+	}
+
+	if !ValidEmail(email) {
+		writeError(w, http.StatusBadRequest, "invalid_email", "E-mail inválido")
+		return
+	}
+
+	if len(message) > maxContactMessageLen {
+		writeError(w, http.StatusBadRequest, "invalid_message", "Mensagem deve ter no máximo 5000 caracteres")
+		return
+	}
+
 	// Send email if client is configured
 	if h.emailClient != nil {
 		go func() {
@@ -60,3 +81,4 @@ func (h *ContactHandler) Contact(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "Mensagem enviada com sucesso"})
 }
+

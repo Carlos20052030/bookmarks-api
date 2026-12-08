@@ -135,6 +135,8 @@ func New(
 		middleware.RequestID,
 		middleware.Logging(logger),
 		middleware.Recovery(logger),
+		middleware.SecurityHeaders,
+		middleware.BodyLimit(1 << 20), // 1 MB body limit
 	)
 
 	return &Server{
