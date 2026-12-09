@@ -4,7 +4,7 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Status](https://img.shields.io/badge/status-live-brightgreen)
 
-**A secure, production-ready REST API for managing private bookmarks and API keys.** Built with Go, Postgres, JWT, and strict per-user ownership — no HTTP framework, just the standard library.
+**API core multi-tenant do ecossistema Nuntix** (`api.nuntix.com.br`), integrado aos serviços `reverse-proxy` e `webhook-dispatcher`. **A secure, production-ready REST API for managing private bookmarks and API keys.** Built with Go, Postgres, JWT, and strict per-user ownership — no HTTP framework, just the standard library.
 
 ## The Problem
 
@@ -19,7 +19,7 @@ This API solves that. It provides a hardened backend designed to handle authenti
 - **Refresh Token Reuse Detection:** Presenting a revoked token immediately revokes every session for that user (mitigating token theft, following RFC 9700).
 - **Strict Ownership:** Every SQL query is scoped by user ID. Cross-user access returns `404` (hiding existence) instead of `403`.
 - **Timing Attack Mitigation:** Dummy bcrypt verification on unknown emails ensures the login takes the same time whether the account exists or not.
-- **Multi-Layer Rate Limiting:** Token bucket per IP (normalized to /64 for IPv6) **and** per email on authentication endpoints.
+- **Multi-Layer Rate Limiting:** Token bucket per IP (normalized to /64 for IPv6) **and** per email on authentication endpoints. Current limiter is in-memory (single-instance).
 - **CORS Ready:** Built-in middleware to allow requests from the Nuntix Frontend (localhost and production domains).
 - **SSRF Protection:** When fetching page titles for bookmarks, private, loopback, CGNAT, and link-local IPs are blocked at the TCP dial level.
 - **Event-Driven:** Publishes `bookmark.created` events asynchronously (Fire-and-Forget) to a separate Webhook Dispatcher service via Redis.
@@ -42,6 +42,10 @@ This API solves that. It provides a hardened backend designed to handle authenti
 | Security Headers | Standard library `net/http` middleware |
 | Body Limit | `http.MaxBytesReader` with 1 MB limit |
 | Webhook Dispatcher | Fire-and-forget via Redis/in-memory channel |
+| Rate Limiter | In-memory (single-instance) |
+| Stripe (billing/webhooks) | billing/webhooks |
+| Email (transactional/password reset) | transactional/password reset |
+| Redis (event stream) | event stream |
 
 ## Quick Start
 
@@ -120,13 +124,13 @@ Authentication via `X-API-Key: nuntix_live_<hex>` header. Takes precedence over 
 ### Webhooks
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (no auth — Stripe does not send JWT). Dispatcher processes event asynchronously. |
+| `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (verified via Stripe-Signature HMAC). Dispatcher processes event asynchronously. |
 | *`POST` | `/webhooks/{id}/test` | (Planned) Test endpoint for a registered webhook ID, validates delivery and returns status. |
 
 ### Public
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (no auth) |
+| `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (verified via Stripe-Signature HMAC) |
 
 ## Design Notes
 
@@ -143,6 +147,8 @@ Authentication via `X-API-Key: nuntix_live_<hex>` header. Takes precedence over 
 
 ## Documentation
 
+This service is the multi-tenant core API of the Nuntix ecosystem (`api.nuntix.com.br`), integrated with `reverse-proxy` and `webhook-dispatcher` services.
+
 - [docs/scope.md](docs/scope.md) — problem, decisions, success criteria
 - [docs/architecture.md](docs/architecture.md) — request lifecycle, auth flow, design decisions
 - [docs/deployment.md](docs/deployment.md) — production setup (Docker Compose on a VPS)
@@ -152,3 +158,8 @@ Authentication via `X-API-Key: nuntix_live_<hex>` header. Takes precedence over 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Testing & CI/CD
+
+- Test suite: `go test ./...` covering auth, billing, fetcher, handler, middleware and storage
+- Automated deploy workflow via GitHub Actions
