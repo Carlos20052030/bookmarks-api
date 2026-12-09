@@ -43,9 +43,9 @@ This API solves that. It provides a hardened backend designed to handle authenti
 | Body Limit | `http.MaxBytesReader` with 1 MB limit |
 | Webhook Dispatcher | Fire-and-forget via Redis/in-memory channel |
 | Rate Limiter | In-memory (single-instance) |
-| Stripe (billing/webhooks) | billing/webhooks |
-| Email (transactional/password reset) | transactional/password reset |
-| Redis (event stream) | event stream |
+| Stripe (billing/webhooks) | github.com/stripe/stripe-go/v79 |
+| Email (transactional/password reset) | Resend API |
+| Redis (event stream) | in-memory channel |
 
 ## Quick Start
 
@@ -125,12 +125,8 @@ Authentication via `X-API-Key: nuntix_live_<hex>` header. Takes precedence over 
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (verified via Stripe-Signature HMAC). Dispatcher processes event asynchronously. |
-| *`POST` | `/webhooks/{id}/test` | (Planned) Test endpoint for a registered webhook ID, validates delivery and returns status. |
+| `POST` | `/webhooks/{id}/test` | Test endpoint for a registered webhook ID, validates delivery and returns status. |
 
-### Public
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/billing/stripe-webhook` | Stripe webhook receiver (verified via Stripe-Signature HMAC) |
 
 ## Design Notes
 
@@ -145,7 +141,11 @@ Authentication via `X-API-Key: nuntix_live_<hex>` header. Takes precedence over 
 - **Security Headers.** Response includes CSP, HSTS, X-Content-Type-Options, X-Frame-Options, X-XSS-Protection, Referrer-Policy, and Permissions-Policy. HSTS set only on HTTPS connections.
 - **1 MB Body Limit.** Request bodies exceeding 1 MB return 413 Request Entity Too Large.
 
-## Documentation
+- **Refresh token storage:** Refresh tokens are stored in PostgreSQL `refresh_tokens` table with SHA-256 hash of the plain token. Server-side revocation on reuse (RFC 9700) automatically revokes all user sessions, mitigating token theft.
+
+- **Event dispatch (fire-and-forget):** Events are published asynchronously via an in-memory channel (256-buffered queue) to the webhook-dispatcher service. Um outbox pattern está planejado para v2, garantindo entrega confirmada e tentativas de retry em caso de falha temporária.
+
+- **Trade-off bcrypt vs HMAC-SHA256 em API keys:** As chaves API carregam 256 bits de entropy de `crypto/rand`. O SHA-256 pré-hashing permite o uso de bcrypt (cabeça de 72 bytes), enquanto HMAC-SHA256 seria mais rápido para verificação, mas não possui o fator de trabalho adaptativo do bcrypt para aumentos de custo no futuro.
 
 This service is the multi-tenant core API of the Nuntix ecosystem (`api.nuntix.com.br`), integrated with `reverse-proxy` and `webhook-dispatcher` services.
 
@@ -160,6 +160,8 @@ This service is the multi-tenant core API of the Nuntix ecosystem (`api.nuntix.c
 MIT — see [LICENSE](LICENSE).
 
 ## Testing & CI/CD
+
+[![Deploy](https://github.com/Carlos20052030/bookmarks-api/actions/workflows/deploy.yml/badge.svg)](https://github.com/Carlos20052030/bookmarks-api/actions/workflows/deploy.yml)
 
 - Test suite: `go test ./...` covering auth, billing, fetcher, handler, middleware and storage
 - Automated deploy workflow via GitHub Actions
