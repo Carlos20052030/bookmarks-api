@@ -110,6 +110,12 @@ CloudMonitor has not been restarted.
 | `internal/domain/api_key.go` & `internal/storage/api_key.go` | done |
 | `internal/handler/api_key.go` with SHA-256 generation and raw key return | done |
 | Wire routes in `server.go` and `main.go` | done |
+| Add hybrid `AuthOrAPIKey` middleware (JWT + X-API-Key) | done |
+| Add security headers (CSP, HSTS, X-Content-Type-Options, etc.) | done |
+| Add 1 MB body limit middleware | done |
+| Add password reset endpoints (/forgot-password, /reset-password) | done |
+| Add billing/Stripe webhook endpoint | done |
+| Add /me user info endpoint | done |
 
 ## Milestones
 
@@ -120,6 +126,7 @@ CloudMonitor has not been restarted.
 | M3 | Week 3 | CRUD + tags + ownership + reuse detection all work; tests green |
 | M4 | Week 4 | Docker Compose runs on the VPS, backups tested, README ready |
 | M5 | V1.1 | CORS working, API Keys endpoints exposed for the Nuntix UI |
+| M6 | V1.1 | Hybrid auth (JWT + API Key), security headers, 1MB body limit |
 
 ## Risks
 
@@ -134,6 +141,7 @@ CloudMonitor has not been restarted.
 | Deploy disturbing CloudMonitor | Never `systemctl restart cloudmonitor`; verification after every step |
 | Docker bypasses ufw silently | Documented in `deployment.md` troubleshooting section |
 | PyCharm save race before `git add` | Always `Ctrl+S`; create new files from the terminal when in doubt |
+| API Key prefix/lookup logic | Prefix-based bcrypt comparison (first 8 hex chars) then full verify |
 
 ## Post-V1 (V2 and beyond)
 
@@ -142,3 +150,4 @@ CloudMonitor has not been restarted.
 - **Prometheus metrics and Grafana dashboards:** To monitor the API health and throughput.
 - **Multi-tenant Webhooks:** Allow users to register webhook endpoints directly from the Nuntix UI (currently handled by the Dispatcher).
 - **CI/CD pipeline:** Replacing manual `git pull` + `docker compose` with GitHub Actions.
+- **Multi-tenant isolation:** V2 will enhance per-user data isolation with Redis cache.

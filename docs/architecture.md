@@ -131,14 +131,25 @@ Every HTTP request goes through the same chain:
    and the request ID on a single line, after the response is written.
 4. **`middleware.Recovery`** — Catches panics, logs the stack, replies
    `500 internal_server_error`, keeps the process alive.
-5. **Route match** — `net/http` `ServeMux` with Go 1.22+ patterns
+5. **`middleware.SecurityHeaders`** — Adds security headers:
+   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+   `X-XSS-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`,
+   `Content-Security-Policy`, `Permissions-Policy`. HSTS set conditionally on HTTPS.
+6. **`middleware.BodyLimit`** — Limits request body to 1 MB (`1 << 20`),
+   returns 413 `Request Entity Too Large` if exceeded.
+7. **Route match** — `net/http` `ServeMux` with Go 1.22+ patterns
    (`GET /bookmarks/{id}`).
-6. **`middleware.Auth`** (protected routes only) — Validates the Bearer token,
-   injects the user ID into the context. On any failure returns `401`.
-7. **Handler** — Parses JSON, validates input, calls a `storage` method,
+8. **`middleware.AuthOrAPIKey`** (protected routes only) — Validates either
+   the Bearer access token (`Authorization: Bearer`) or the API Key
+   (`X-API-Key: nuntix_live_<hex>`). API Key takes precedence over JWT.
+   On any failure returns `401`. Injects user ID into request context.
+9. **Handler** — Parses JSON, validates input, calls a `storage` method,
    writes a JSON response.
 
-The order matters. CORS must be first so preflight (OPTIONS) requests pass without needing authentication. Logging outside Recovery so a panic still produces a log line with `status=500`.
+The order matters. CORS must be first so preflight (OPTIONS) requests pass
+without needing authentication. Logging outside Recovery so a panic still
+produces a log line with `status=500`. BodyLimit before Handler so large
+bodies are rejected early.
 
 ## 6. Authentication Flows
 
@@ -205,36 +216,94 @@ their other sessions close — a visible signal that something is wrong.
 
 ### 6.2. API Key Flow (Machine-to-Machine)
 
-While JWTs are used for user sessions, API Keys are used for server-to-server integrations (e.g., scripts, CLIs, or the Webhook Dispatcher).
+While JWTs are used for user sessions, API Keys are used for server-to-server
+integrations (e.g., scripts, CLIs, or the Webhook Dispatcher). Authentication
+uses the `AuthOrAPIKey` middleware which checks headers in this order:
 
-#### Generation
+1. **`X-API-Key: nuntix_live_<hex>`** — Takes precedence over JWT. The key
+   is prefixed with `nuntix_live_`, hashed with SHA-256 then bcrypt'd (to
+   fit bcrypt's 72-byte input limit), and verified by looking up the key
+   prefix and comparing bcrypt hashes.
+2. **`Authorization: Bearer <access_token>`** — Falls back to JWT validation
+   if no valid API Key header is present.
+
+#### API Key Generation
 
 ```text
 POST /api-keys {name}
     |
     +-- generate 32 random bytes (crypto/rand)
     +-- rawKey = "nuntix_live_" + hex(bytes)
-    +-- hash = SHA-256(rawKey)
+    +-- sha256Hash = SHA-256(rawKey)  // pre-hash for bcrypt input limit
+    +-- bcryptHash = bcrypt.generate(sha256Hash)  // bcrypt's 72-byte limit
     +-- INSERT INTO api_keys (user_id, name, key_prefix, key_hash)
-    +-- 201 {key_metadata, raw_key} // raw_key is returned ONLY ONCE
+    +-- 201 {key_metadata, raw_key} // raw_key returned ONLY ONCE
 ```
 
-The raw key is never stored in the database. Only the SHA-256 hash is persisted. If the database is compromised, the attacker cannot use the keys. The `nuntix_live_` prefix is used to help secret scanners (like GitHub's) identify leaked keys.
+The raw key is never stored in the database. Only the bcrypt hash (of the
+SHA-256 pre-hash) is persisted. If the database is compromised, the attacker
+cannot use the keys. The `nuntix_live_` prefix helps secret scanners (like
+GitHub's) identify leaked credentials.
 
-#### Authentication
+#### API Key Authentication
 
-When a request arrives with an API Key instead of a JWT:
+The `AuthOrAPIKey` middleware:
+
+- **Checks `X-API-Key` header first** — If present and valid (starts with
+  `nuntix_live_`, prefix lookup + bcrypt comparison), injects user ID and
+  skips JWT validation entirely.
+- **Falls back to JWT** — If no `X-API-Key` header or invalid, validates
+  `Authorization: Bearer <token>` as access token.
+
+### 6.3. Password Reset Flow
+
+#### Forgot Password
 
 ```text
-Authorization: Bearer nuntix_live_abc123...
+POST /auth/forgot-password {email}
     |
-    +-- extract token from header
-    +-- hash = SHA-256(token)
-    +-- SELECT user_id FROM api_keys WHERE key_hash = hash AND revoked_at IS NULL
-    |       +-- if not found: 401 Unauthorized
-    +-- inject user_id into the request context
-    +-- proceed to the handler
+    +-- normalize email
+    +-- ValidEmail check
+    +-- If user exists: create password reset token (32 random bytes,
+      64 hex chars, 256 bits entropy), store with 1-hour TTL
+    +-- Always return 200 OK to prevent email enumeration
+    +-- Send email asynchronously via Resend (if configured)
 ```
+
+#### Reset Password
+
+```text
+POST /auth/reset-password {token, new_password}
+    |
+    +-- Validate token exists and not expired
+    +-- Hash new password with bcrypt cost 12
+    +-- Update user password in database
+    +-- Mark reset token as used
+    +-- 200 OK with success message
+```
+
+### 6.4. Webhook Dispatcher Integration (Fire-and-Forget)
+
+When a bookmark is created, the API publishes a `bookmark.created` event
+to the Webhook Dispatcher asynchronously:
+
+```text
+Bookmark Creation → event channel (capacity 256) → 2 background goroutines
+      → HTTP POST to Dispatcher → Dispatcher processes and stores event
+```
+
+**Key characteristics:**
+
+- **Fire-and-forget:** The API request returns `201 Created` immediately.
+  It never blocks waiting for the Dispatcher.
+- **Bounded buffer:** Events pushed to a buffered channel (capacity 256).
+- **Two consumers:** Two background goroutines read from the channel and
+  send HTTP POST requests to the Dispatcher.
+- **Redis/in-memory:** Events are held in memory (or Redis Streams) until
+  consumed. If Dispatcher is unreachable, error is logged and event is
+  dropped — user experience is unaffected.
+- **Dispatcher URL:** Configured via `DISPATCHER_URL` env variable
+  (`http://host.docker.internal:8080` on Mac/Windows, or extra_hosts on Linux).
 
 ## 7. Ownership Model
 

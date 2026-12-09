@@ -247,4 +247,14 @@ docker compose up -d
   JWTs signed with the old secret become invalid.
 - **The `INGEST_TOKEN` must be identical to the Webhook Dispatcher's token.** This authenticates internal service-to-service communication.
 - **CORS is restricted** to localhost (for development) and `https://nuntix.com.br` (for production).
+- **API Keys** are hashed with SHA-256 + bcrypt; raw key is never stored.
+  The `nuntix_live_` prefix helps secret scanners identify leaked credentials.
+- **Security Headers** are set on all responses: CSP, HSTS (HTTPS only),
+  X-Content-Type-Options, X-Frame-Options, X-XSS-Protection,
+  Referrer-Policy, Permissions-Policy.
+- **1 MB Body Limit** enforced on all request bodies to prevent resource
+  exhaustion (returns 413 status).
+- **Ingress/Binding:** In production, the API listens on port 8080 internally
+  and is mapped to `127.0.0.1:8081` via Docker Compose. The Nuntix Reverse
+  Proxy handles external TLS termination and routes traffic to the API.
 ```
