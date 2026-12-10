@@ -42,7 +42,7 @@ func (s *SQLiteStore) RecordEvent(event stripe.Event, success bool) error {
 		return err
 	}
 
-	eventCreatedAt := time.Unix(event.Created, 0)
+	eventCreatedAt := time.Unix(event.Created, 0).UTC().Format("2006-01-02 15:04:05")
 
 	_, err = s.db.Exec(
 		`INSERT INTO stripe_events (event_id, event_type, payload_json, event_created_at, processed_at, success)
@@ -436,7 +436,9 @@ func TestWebhookHandler_OutOfOrderEvents(t *testing.T) {
 		}
 	})
 
-	// Full handler integration tests
+	// Ensure consistent time formatting with parseSQLiteTime format ("2006-01-02 15:04:05")
+	// by using Unix timestamps directly for comparisons in the test.
+	// This ensures the format stored in SQLite matches what parseSQLiteTime expects.
 	runWithDB(t, "Handler: older invoice.payment_succeeded should be ignored (returns 200, no state change)", func(t *testing.T, db *sql.DB, store *SQLiteStore) {
 		customerID := "cus_integration_1"
 		now := time.Now()

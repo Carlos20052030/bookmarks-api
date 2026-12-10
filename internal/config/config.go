@@ -73,6 +73,9 @@ func Load() (*Config, error) {
 	}
 
 	cfg.Database.Host = os.Getenv("POSTGRES_HOST")
+	if cfg.Database.Host == "" {
+		return nil, fmt.Errorf("POSTGRES_HOST is required")
+	}
 	cfg.Database.User = os.Getenv("POSTGRES_USER")
 	cfg.Database.Password = os.Getenv("POSTGRES_PASSWORD")
 	cfg.Database.Name = os.Getenv("POSTGRES_DB")
