@@ -4,13 +4,13 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Status](https://img.shields.io/badge/status-live-brightgreen)
 
-**API core multi-tenant do ecossistema Nuntix** (`api.nuntix.com.br`), integrado aos serviços `reverse-proxy` e `webhook-dispatcher`. **A secure, production-ready REST API for managing private bookmarks and API keys.** Built with Go, Postgres, JWT, and strict per-user ownership — no HTTP framework, just the standard library.
+**API core multi-tenant do ecossistema Nuntix** (`api.nuntix.com.br`), integrado aos serviços `reverse-proxy` e `webhook-dispatcher`. **A V1 self-hosted REST API for managing private bookmarks and API keys.** Built with Go, Postgres, JWT, and strict per-user ownership — no HTTP framework, just the standard library.
 
 ## The Problem
 
 Most bookmarking tools are either public, lack proper data isolation, or rely on heavy third-party SaaS platforms. If you are building a product that needs to store users' private bookmarks with tags, or if you need to issue secure API keys for machine-to-machine integrations, you need a backend that guarantees **absolute data isolation** and doesn't leak information through side channels.
 
-This API solves that. It provides a hardened backend designed to handle authentication, authorization, and data storage with production-grade security practices out of the box.
+This API provides a V1 self-hosted implementation designed to handle authentication, authorization, and data storage with security practices appropriate for a single-VPS deployment.
 
 ## Features
 
@@ -22,7 +22,7 @@ This API solves that. It provides a hardened backend designed to handle authenti
 - **Multi-Layer Rate Limiting:** Token bucket per IP (normalized to /64 for IPv6) **and** per email on authentication endpoints. Current limiter is in-memory (single-instance).
 - **CORS Ready:** Built-in middleware to allow requests from the Nuntix Frontend (localhost and production domains).
 - **SSRF Protection:** When fetching page titles for bookmarks, private, loopback, CGNAT, and link-local IPs are blocked at the TCP dial level.
-- **Event-Driven:** Publishes `bookmark.created` events asynchronously (Fire-and-Forget) to a separate Webhook Dispatcher service via Redis.
+- **Event-Driven:** Publishes `bookmark.created` events asynchronously (Fire-and-Forget) to a separate Webhook Dispatcher service via an in-memory channel (256-buffered queue).
 - **Zero Framework:** `net/http` with Go 1.22+ `ServeMux` patterns; `database/sql` with `pgx` driver.
 - **Security Headers:** X-Content-Type-Options, X-Frame-Options, X-XSS-Protection, Referrer-Policy, Content-Security-Policy, Permissions-Policy, Strict-Transport-Security (HSTS), set conditionally on HTTPS.
 - **Body Limit:** Maximum 1 MB request body size to prevent resource exhaustion.
@@ -41,7 +41,7 @@ This API solves that. It provides a hardened backend designed to handle authenti
 | Container | Docker (multi-stage, `alpine` runtime) |
 | Security Headers | Standard library `net/http` middleware |
 | Body Limit | `http.MaxBytesReader` with 1 MB limit |
-| Webhook Dispatcher | Fire-and-forget via Redis/in-memory channel |
+| Webhook Dispatcher | Fire-and-forget via in-memory channel (256-buffered queue) |
 | Rate Limiter | In-memory (single-instance) |
 | Stripe (billing/webhooks) | github.com/stripe/stripe-go/v79 |
 | Email (transactional/password reset) | Resend API |
