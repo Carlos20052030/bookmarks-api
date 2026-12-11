@@ -10,29 +10,56 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrTagNameTaken is returned when a tag with the same (user_id, name)
-// pair already exists. Mirrors ErrEmailTaken for users.
-var ErrTagNameTaken = errors.New("tag name already taken")
+const outboxTagCreated = "tag.created"
+const outboxTagDeleted = "tag.deleted"
 
 // CreateTag inserts a new tag for the user. Returns ErrTagNameTaken when
 // the user already has a tag with the same name.
-func (s *Store) CreateTag(ctx context.Context, userID uuid.UUID, name string) (domain.Tag, error) {
+// If tx is provided, the operation and outbox event recording happen within the same transaction.
+func (s *Store) CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, name string) (domain.Tag, error) {
 	const q = `
 		INSERT INTO tags (user_id, name)
 		VALUES ($1, $2)
 		RETURNING id, user_id, name, created_at
 	`
 	var tag domain.Tag
-	err := s.db.QueryRowContext(ctx, q, userID, name).Scan(
-		&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
-	)
+	var err error
+	if tx != nil {
+		err = tx.QueryRowContext(ctx, q, userID, name).Scan(
+			&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
+		)
+	} else {
+		err = s.db.QueryRowContext(ctx, q, userID, name).Scan(
+			&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
+		)
+	}
 	if err != nil {
 		if isUniqueViolation(err) {
 			return domain.Tag{}, ErrTagNameTaken
 		}
 		return domain.Tag{}, fmt.Errorf("create tag: %w", err)
 	}
+	// Record event in outbox within the same transaction.
+	if tx != nil {
+		if err := s.insertTagRecordEvent(ctx, tx, tag.ID, userID, outboxTagCreated); err != nil {
+			return domain.Tag{}, fmt.Errorf("record tag created event: %w", err)
+		}
+	}
 	return tag, nil
+}
+
+// insertTagRecordEvent inserts an outbox event for tag create/delete operations.
+func (s *Store) insertTagRecordEvent(ctx context.Context, tx *sql.Tx, tagID uuid.UUID, userID uuid.UUID, eventType string) error {
+	const q = `
+		INSERT INTO outbox_events (id, event_type, payload, created_at)
+		VALUES ($1, $2, $3, NOW())
+	`
+	eventID := uuid.NewString()
+	// Include tag data in the payload as expected by the webhook-dispatcher.
+	// The payload contains a "data" map with the tag ID.
+	payload := fmt.Sprintf(`{"data":{"id":"%s"}}`, tagID)
+	_, err := tx.ExecContext(ctx, q, eventID, eventType, payload)
+	return err
 }
 
 // ListTags returns all tags owned by the user, ordered by name.
@@ -83,9 +110,16 @@ func (s *Store) GetTagByID(ctx context.Context, userID, id uuid.UUID) (domain.Ta
 
 // DeleteTag removes a tag owned by the user.
 // Returns ErrNotFound if no matching row was deleted.
-func (s *Store) DeleteTag(ctx context.Context, userID, id uuid.UUID) error {
+// If tx is provided, the operation and outbox event recording happen within the same transaction.
+func (s *Store) DeleteTag(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID) error {
 	const q = `DELETE FROM tags WHERE id = $1 AND user_id = $2`
-	res, err := s.db.ExecContext(ctx, q, id, userID)
+	var res sql.Result
+	var err error
+	if tx != nil {
+		res, err = tx.ExecContext(ctx, q, id, userID)
+	} else {
+		res, err = s.db.ExecContext(ctx, q, id, userID)
+	}
 	if err != nil {
 		return fmt.Errorf("delete tag: %w", err)
 	}
@@ -95,6 +129,12 @@ func (s *Store) DeleteTag(ctx context.Context, userID, id uuid.UUID) error {
 	}
 	if n == 0 {
 		return ErrNotFound
+	}
+	// Record event in outbox within the same transaction.
+	if tx != nil {
+		if err := s.insertTagRecordEvent(ctx, tx, id, userID, outboxTagDeleted); err != nil {
+			return fmt.Errorf("record tag deleted event: %w", err)
+		}
 	}
 	return nil
 }

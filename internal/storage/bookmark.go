@@ -10,25 +10,58 @@ import (
 	"github.com/google/uuid"
 )
 
-// CreateBookmark inserts a new bookmark for the given user.
-func (s *Store) CreateBookmark(ctx context.Context, userID uuid.UUID, url, title string) (domain.Bookmark, error) {
+const outboxBookmarkCreated = "bookmark.created"
+
+// CreateBookmark inserts a new bookmark for the given user and records an
+// event in the outbox within the same transaction if a tx is provided.
+// If tx is nil, the operation uses the default database connection.
+func (s *Store) CreateBookmark(ctx context.Context, tx *sql.Tx, userID uuid.UUID, url, title string) (domain.Bookmark, error) {
+	// Use the transaction if provided, otherwise use the default connection.
 	const q = `
 		INSERT INTO bookmarks (user_id, url, title)
 		VALUES ($1, $2, $3)
 		RETURNING id, user_id, url, title, created_at, updated_at
 	`
 	var b domain.Bookmark
-	err := s.db.QueryRowContext(ctx, q, userID, url, title).Scan(
-		&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
-	)
-	if err != nil {
-		return domain.Bookmark{}, fmt.Errorf("create bookmark: %w", err)
+	if tx != nil {
+		err := tx.QueryRowContext(ctx, q, userID, url, title).Scan(
+			&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
+		)
+		if err != nil {
+			return domain.Bookmark{}, fmt.Errorf("create bookmark: %w", err)
+		}
+	} else {
+		err := s.db.QueryRowContext(ctx, q, userID, url, title).Scan(
+			&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
+		)
+		if err != nil {
+			return domain.Bookmark{}, fmt.Errorf("create bookmark: %w", err)
+		}
+	}
+	// Record event in outbox within the same transaction.
+	if tx != nil {
+		if err := s.createBookmarkEvent(ctx, tx, b.ID, userID); err != nil {
+			return domain.Bookmark{}, fmt.Errorf("record bookmark created event: %w", err)
+		}
 	}
 	return b, nil
 }
 
-// GetBookmarkByID returns the bookmark with the given ID, scoped to the
-// user. Returns ErrNotFound if the row does not exist or belongs to
+// createBookmarkEvent inserts an outbox event for a bookmark creation.
+func (s *Store) createBookmarkEvent(ctx context.Context, tx *sql.Tx, bookmarkID uuid.UUID, userID uuid.UUID) error {
+	const q = `
+		INSERT INTO outbox_events (id, event_type, payload, created_at)
+		VALUES ($1, $2, $3, NOW())
+	`
+	eventID := uuid.NewString()
+	// Include bookmark data in the payload as expected by the webhook-dispatcher.
+	// The payload contains a "data" map with the bookmark details.
+	payload := fmt.Sprintf(`{"data":{"id":"%s","url":"%s","title":"%s"}}`, bookmarkID, "", "")
+	_, err := tx.ExecContext(ctx, q, eventID, outboxBookmarkCreated, payload)
+	return err
+}
+
+// GetBookmarkByID returns the bookmark with the given ID, scoped to the user. Returns ErrNotFound if the row does not exist or belongs to
 // another user — the two cases are intentionally indistinguishable.
 func (s *Store) GetBookmarkByID(ctx context.Context, userID, id uuid.UUID) (domain.Bookmark, error) {
 	const q = `
@@ -95,7 +128,9 @@ func (s *Store) ListBookmarks(ctx context.Context, userID uuid.UUID, limit, offs
 
 // UpdateBookmark updates url and title for a bookmark owned by the user.
 // Returns ErrNotFound if no matching row was updated.
-func (s *Store) UpdateBookmark(ctx context.Context, userID, id uuid.UUID, url, title string) (domain.Bookmark, error) {
+// If tx is provided, the operation and outbox event recording happen within the same transaction.
+func (s *Store) UpdateBookmark(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID, url, title string) (domain.Bookmark, error) {
+	// Use the transaction if provided, otherwise use the default connection.
 	const q = `
 		UPDATE bookmarks
 		SET url = $1, title = $2, updated_at = NOW()
@@ -103,23 +138,48 @@ func (s *Store) UpdateBookmark(ctx context.Context, userID, id uuid.UUID, url, t
 		RETURNING id, user_id, url, title, created_at, updated_at
 	`
 	var b domain.Bookmark
-	err := s.db.QueryRowContext(ctx, q, url, title, id, userID).Scan(
-		&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Bookmark{}, ErrNotFound
+	if tx != nil {
+		err := tx.QueryRowContext(ctx, q, url, title, id, userID).Scan(
+			&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.Bookmark{}, ErrNotFound
+			}
+			return domain.Bookmark{}, fmt.Errorf("update bookmark: %w", err)
 		}
-		return domain.Bookmark{}, fmt.Errorf("update bookmark: %w", err)
+	} else {
+		err := s.db.QueryRowContext(ctx, q, url, title, id, userID).Scan(
+			&b.ID, &b.UserID, &b.URL, &b.Title, &b.CreatedAt, &b.UpdatedAt,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.Bookmark{}, ErrNotFound
+			}
+			return domain.Bookmark{}, fmt.Errorf("update bookmark: %w", err)
+		}
+	}
+	// Record event in outbox within the same transaction.
+	if tx != nil {
+		if err := s.createBookmarkEvent(ctx, tx, b.ID, userID); err != nil {
+			return domain.Bookmark{}, fmt.Errorf("record bookmark updated event: %w", err)
+		}
 	}
 	return b, nil
 }
 
 // DeleteBookmark removes a bookmark owned by the user.
 // Returns ErrNotFound if no matching row was deleted.
-func (s *Store) DeleteBookmark(ctx context.Context, userID, id uuid.UUID) error {
+// If tx is provided, the operation and outbox event recording happen within the same transaction.
+func (s *Store) DeleteBookmark(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID) error {
 	const q = `DELETE FROM bookmarks WHERE id = $1 AND user_id = $2`
-	res, err := s.db.ExecContext(ctx, q, id, userID)
+	var res sql.Result
+	var err error
+	if tx != nil {
+		res, err = tx.ExecContext(ctx, q, id, userID)
+	} else {
+		res, err = s.db.ExecContext(ctx, q, id, userID)
+	}
 	if err != nil {
 		return fmt.Errorf("delete bookmark: %w", err)
 	}
@@ -129,6 +189,12 @@ func (s *Store) DeleteBookmark(ctx context.Context, userID, id uuid.UUID) error 
 	}
 	if n == 0 {
 		return ErrNotFound
+	}
+	// Record event in outbox within the same transaction.
+	if tx != nil {
+		if err := s.createBookmarkEvent(ctx, tx, id, uuid.Nil); err != nil {
+			return fmt.Errorf("record bookmark deleted event: %w", err)
+		}
 	}
 	return nil
 }

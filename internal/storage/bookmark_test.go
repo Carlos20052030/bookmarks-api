@@ -13,7 +13,7 @@ func TestCreateBookmark_Success(t *testing.T) {
 	ctx := context.Background()
 	user := mustCreateUser(t, "bm1@example.com")
 
-	b, err := testStore.CreateBookmark(ctx, user.ID, "https://example.com", "Example")
+	b, err := testStore.CreateBookmark(ctx, nil, user.ID, "https://example.com", "Example")
 	if err != nil {
 		t.Fatalf("CreateBookmark: %v", err)
 	}
@@ -32,7 +32,7 @@ func TestGetBookmarkByID_Found(t *testing.T) {
 	cleanTables(t)
 	ctx := context.Background()
 	user := mustCreateUser(t, "bm2@example.com")
-	created, _ := testStore.CreateBookmark(ctx, user.ID, "https://a.com", "A")
+	created, _ := testStore.CreateBookmark(ctx, nil, user.ID, "https://a.com", "A")
 
 	got, err := testStore.GetBookmarkByID(ctx, user.ID, created.ID)
 	if err != nil {
@@ -62,7 +62,7 @@ func TestGetBookmarkByID_IDOR(t *testing.T) {
 	alice := mustCreateUser(t, "alice@example.com")
 	bob := mustCreateUser(t, "bob@example.com")
 
-	aliceBookmark, _ := testStore.CreateBookmark(ctx, alice.ID, "https://alice.com", "Alice")
+	aliceBookmark, _ := testStore.CreateBookmark(ctx, nil, alice.ID, "https://alice.com", "Alice")
 
 	_, err := testStore.GetBookmarkByID(ctx, bob.ID, aliceBookmark.ID)
 	if !errors.Is(err, ErrNotFound) {
@@ -76,9 +76,9 @@ func TestListBookmarks_OnlyOwn(t *testing.T) {
 	alice := mustCreateUser(t, "alice2@example.com")
 	bob := mustCreateUser(t, "bob2@example.com")
 
-	_, _ = testStore.CreateBookmark(ctx, alice.ID, "https://a1.com", "")
-	_, _ = testStore.CreateBookmark(ctx, alice.ID, "https://a2.com", "")
-	_, _ = testStore.CreateBookmark(ctx, bob.ID, "https://b1.com", "")
+	_, _ = testStore.CreateBookmark(ctx, nil, alice.ID, "https://a1.com", "")
+	_, _ = testStore.CreateBookmark(ctx, nil, alice.ID, "https://a2.com", "")
+	_, _ = testStore.CreateBookmark(ctx, nil, bob.ID, "https://b1.com", "")
 
 	got, err := testStore.ListBookmarks(ctx, alice.ID, 10, 0, uuid.Nil)
 	if err != nil {
@@ -95,7 +95,7 @@ func TestListBookmarks_Pagination(t *testing.T) {
 	user := mustCreateUser(t, "bm4@example.com")
 
 	for i := 0; i < 5; i++ {
-		_, _ = testStore.CreateBookmark(ctx, user.ID, "https://a.com", "")
+		_, _ = testStore.CreateBookmark(ctx, nil, user.ID, "https://a.com", "")
 	}
 
 	page1, _ := testStore.ListBookmarks(ctx, user.ID, 2, 0, uuid.Nil)
@@ -112,9 +112,9 @@ func TestUpdateBookmark_Success(t *testing.T) {
 	cleanTables(t)
 	ctx := context.Background()
 	user := mustCreateUser(t, "bm5@example.com")
-	created, _ := testStore.CreateBookmark(ctx, user.ID, "https://old.com", "Old")
+	created, _ := testStore.CreateBookmark(ctx, nil, user.ID, "https://old.com", "Old")
 
-	updated, err := testStore.UpdateBookmark(ctx, user.ID, created.ID, "https://new.com", "New")
+	updated, err := testStore.UpdateBookmark(ctx, nil, user.ID, created.ID, "https://new.com", "New")
 	if err != nil {
 		t.Fatalf("UpdateBookmark: %v", err)
 	}
@@ -128,9 +128,9 @@ func TestUpdateBookmark_IDOR(t *testing.T) {
 	ctx := context.Background()
 	alice := mustCreateUser(t, "alice3@example.com")
 	bob := mustCreateUser(t, "bob3@example.com")
-	aliceBookmark, _ := testStore.CreateBookmark(ctx, alice.ID, "https://a.com", "A")
+	aliceBookmark, _ := testStore.CreateBookmark(ctx, nil, alice.ID, "https://a.com", "A")
 
-	_, err := testStore.UpdateBookmark(ctx, bob.ID, aliceBookmark.ID, "https://hacked.com", "Hacked")
+	_, err := testStore.UpdateBookmark(ctx, nil, bob.ID, aliceBookmark.ID, "https://hacked.com", "Hacked")
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for cross-user update, got %v", err)
 	}
@@ -140,9 +140,9 @@ func TestDeleteBookmark_Success(t *testing.T) {
 	cleanTables(t)
 	ctx := context.Background()
 	user := mustCreateUser(t, "bm6@example.com")
-	created, _ := testStore.CreateBookmark(ctx, user.ID, "https://a.com", "")
+	created, _ := testStore.CreateBookmark(ctx, nil, user.ID, "https://a.com", "")
 
-	if err := testStore.DeleteBookmark(ctx, user.ID, created.ID); err != nil {
+	if err := testStore.DeleteBookmark(ctx, nil, user.ID, created.ID); err != nil {
 		t.Fatalf("DeleteBookmark: %v", err)
 	}
 	if _, err := testStore.GetBookmarkByID(ctx, user.ID, created.ID); !errors.Is(err, ErrNotFound) {
@@ -155,9 +155,9 @@ func TestDeleteBookmark_IDOR(t *testing.T) {
 	ctx := context.Background()
 	alice := mustCreateUser(t, "alice4@example.com")
 	bob := mustCreateUser(t, "bob4@example.com")
-	aliceBookmark, _ := testStore.CreateBookmark(ctx, alice.ID, "https://a.com", "")
+	aliceBookmark, _ := testStore.CreateBookmark(ctx, nil, alice.ID, "https://a.com", "")
 
-	err := testStore.DeleteBookmark(ctx, bob.ID, aliceBookmark.ID)
+	err := testStore.DeleteBookmark(ctx, nil, bob.ID, aliceBookmark.ID)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for cross-user delete, got %v", err)
 	}

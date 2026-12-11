@@ -14,6 +14,7 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/email"
 	"github.com/Carlos20052030/bookmarks-api/internal/fetcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/handler"
+	"github.com/Carlos20052030/bookmarks-api/internal/relay"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/server"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -75,6 +76,26 @@ func main() {
 	authHandler := handler.NewAuthHandler(store, emailClient, cfg.JWT.Secret, slog.Default())
 	bookmarkHandler := handler.NewBookmarkHandler(store, titleFetcher, dispClient, slog.Default())
 	tagHandler := handler.NewTagHandler(store, slog.Default())
+
+	// Initialize the relay for outbox event publication.
+	relay := relay.NewRelay(db, relay.NewRedisPublisher(dispClient))
+	relay.Start(ctx)
+
+	// Periodically cleanup old published events (once per minute).
+	cleanupTicker := time.NewTicker(60 * time.Second)
+	defer cleanupTicker.Stop()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cleanupTicker.C:
+				if err := relay.CleanupOldEvents(ctx); err != nil {
+					slog.Error("relay: cleanup old events failed", "err", err)
+				}
+			}
+		}
+	}()
 
 	// Initialize API Keys handler
 	apiKeyHandler := handler.NewAPIKeyHandler(store)

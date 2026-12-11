@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -26,7 +27,7 @@ type fakeTagStore struct {
 	list          []domain.Tag
 }
 
-func (f *fakeTagStore) CreateTag(_ context.Context, userID uuid.UUID, name string) (domain.Tag, error) {
+func (f *fakeTagStore) CreateTag(_ context.Context, _ *sql.Tx, userID uuid.UUID, name string) (domain.Tag, error) {
 	f.createdUserID = userID
 	f.createdName = name
 	if f.createErr != nil {
@@ -42,7 +43,7 @@ func (f *fakeTagStore) ListTags(_ context.Context, _ uuid.UUID) ([]domain.Tag, e
 	return f.list, nil
 }
 
-func (f *fakeTagStore) DeleteTag(_ context.Context, _, id uuid.UUID) error {
+func (f *fakeTagStore) DeleteTag(_ context.Context, _ *sql.Tx, userID, id uuid.UUID) error {
 	f.deletedID = id
 	return f.deleteErr
 }

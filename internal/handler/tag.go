@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -21,9 +22,9 @@ const (
 
 // TagStore is the subset of storage operations the tag handler needs.
 type TagStore interface {
-	CreateTag(ctx context.Context, userID uuid.UUID, name string) (domain.Tag, error)
+	CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, name string) (domain.Tag, error)
 	ListTags(ctx context.Context, userID uuid.UUID) ([]domain.Tag, error)
-	DeleteTag(ctx context.Context, userID, id uuid.UUID) error
+	DeleteTag(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID) error
 }
 
 type TagHandler struct {
@@ -67,7 +68,7 @@ func (h *TagHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tag, err := h.store.CreateTag(r.Context(), userID, name)
+	tag, err := h.store.CreateTag(r.Context(), nil, userID, name)
 	if err != nil {
 		if errors.Is(err, storage.ErrTagNameTaken) {
 			writeError(w, http.StatusConflict, "tag_name_taken", "Já existe uma tag com este nome")
@@ -120,7 +121,7 @@ func (h *TagHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.DeleteTag(r.Context(), userID, id); err != nil {
+	if err := h.store.DeleteTag(r.Context(), nil, userID, id); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "")
 			return
