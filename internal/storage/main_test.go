@@ -40,11 +40,10 @@ func TestMain(m *testing.M) {
 }
 
 // cleanTables truncates all application tables and resets sequences.
-// Called at the start of every test that touches the DB.
 func cleanTables(t *testing.T) {
 	t.Helper()
 	_, err := testDB.ExecContext(context.Background(),
-		`TRUNCATE TABLE password_resets, refresh_tokens, users RESTART IDENTITY CASCADE`)
+		`TRUNCATE TABLE password_resets, refresh_tokens, users, outbox_events RESTART IDENTITY CASCADE`)
 	if err != nil {
 		t.Fatalf("truncate: %v", err)
 	}

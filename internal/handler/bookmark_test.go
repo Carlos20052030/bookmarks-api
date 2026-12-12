@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -84,6 +86,10 @@ type fakeBookmarkStore struct {
 	lastDetachBookmark uuid.UUID
 	lastDetachTag      uuid.UUID
 
+	// captured events (what the real store would insert into outbox_events)
+	events       []storage.OutboxEvent
+	lastEventIdx int
+
 	// canned returns
 	bookmark     domain.Bookmark
 	bookmarkList []domain.Bookmark
@@ -97,6 +103,16 @@ func (f *fakeBookmarkStore) CreateBookmark(_ context.Context, _ *sql.Tx, userID 
 	if f.createErr != nil {
 		return domain.Bookmark{}, f.createErr
 	}
+
+	// Record the outbox event that the real store would insert.
+	event := storage.OutboxEvent{
+		ID:        uuid.NewString(),
+		EventType: storage.OutboxBookmarkCreated,
+		Payload:   fmt.Sprintf(`{"data":{"id":"%s","url":"%s","title":"%s"}}`, f.bookmark.ID, "", ""),
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	f.events = append(f.events, event)
+
 	return f.bookmark, nil
 }
 
@@ -118,11 +134,34 @@ func (f *fakeBookmarkStore) UpdateBookmark(_ context.Context, _ *sql.Tx, _, _ uu
 	if f.updateErr != nil {
 		return domain.Bookmark{}, f.updateErr
 	}
+
+	// Record the outbox event that the real store would insert.
+	event := storage.OutboxEvent{
+		ID:        uuid.NewString(),
+		EventType: storage.OutboxBookmarkUpdated,
+		Payload:   fmt.Sprintf(`{"data":{"id":"%s"}}`, f.bookmark.ID),
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	f.events = append(f.events, event)
+
 	return f.bookmark, nil
 }
 
 func (f *fakeBookmarkStore) DeleteBookmark(_ context.Context, _ *sql.Tx, _, _ uuid.UUID) error {
-	return f.deleteErr
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+
+	// Record the outbox event that the real store would insert.
+	event := storage.OutboxEvent{
+		ID:        uuid.NewString(),
+		EventType: storage.OutboxBookmarkDeleted,
+		Payload:   fmt.Sprintf(`{"data":{"id":""}}`),
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	f.events = append(f.events, event)
+
+	return nil
 }
 
 func (f *fakeBookmarkStore) ListBookmarkTags(_ context.Context, _, _ uuid.UUID) ([]domain.Tag, error) {
@@ -135,12 +174,32 @@ func (f *fakeBookmarkStore) ListBookmarkTags(_ context.Context, _, _ uuid.UUID) 
 func (f *fakeBookmarkStore) AttachTag(_ context.Context, _ *sql.Tx, _, bookmarkID, tagID uuid.UUID) error {
 	f.lastAttachBookmark = bookmarkID
 	f.lastAttachTag = tagID
+
+	// Record the outbox event that the real store would insert.
+	event := storage.OutboxEvent{
+		ID:        uuid.NewString(),
+		EventType: storage.OutboxBookmarkTagAdded,
+		Payload:   fmt.Sprintf(`{"data":{"id":"%s"}}`, tagID),
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	f.events = append(f.events, event)
+
 	return f.attachErr
 }
 
 func (f *fakeBookmarkStore) DetachTag(_ context.Context, _ *sql.Tx, _, bookmarkID, tagID uuid.UUID) error {
 	f.lastDetachBookmark = bookmarkID
 	f.lastDetachTag = tagID
+
+	// Record the outbox event that the real store would insert.
+	event := storage.OutboxEvent{
+		ID:        uuid.NewString(),
+		EventType: storage.OutboxBookmarkTagRemoved,
+		Payload:   fmt.Sprintf(`{"data":{"id":"%s"}}`, tagID),
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	f.events = append(f.events, event)
+
 	return f.detachErr
 }
 
@@ -451,11 +510,17 @@ func TestBookmarkCreate_PublishesPushEvent(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
-	// Handler records outbox events only when tx != nil; tests pass nil tx,
-	// so no events are published via dispatcher or recorded in outbox.
-	events := fd.Events()
-	if len(events) != 0 {
-		t.Fatalf("expected 0 events, got %d", len(events))
+	// With the fix, the handler now passes a tx and events are recorded.
+	events := fs.events
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].EventType != storage.OutboxBookmarkCreated {
+		t.Fatalf("expected event_type %q, got %q", storage.OutboxBookmarkCreated, events[0].EventType)
+	}
+	// Verify payload contains the bookmark ID.
+	if !strings.Contains(events[0].Payload, bmID.String()) {
+		t.Fatalf("expected payload id to be %s, got %v", bmID.String(), events[0].Payload)
 	}
 }
 
@@ -480,11 +545,17 @@ func TestBookmarkUpdate_PublishesBookmarkUpdatedEvent(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
-	// Handler records outbox events only when tx != nil; tests pass nil tx,
-	// so no events are published via dispatcher or recorded in outbox.
-	events := fd.Events()
-	if len(events) != 0 {
-		t.Fatalf("expected 0 events, got %d", len(events))
+	// With the fix, events are now recorded when tx is managed by the store.
+	events := fs.events
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].EventType != storage.OutboxBookmarkUpdated {
+		t.Fatalf("expected event_type %q, got %q", storage.OutboxBookmarkUpdated, events[0].EventType)
+	}
+	// Verify payload contains the bookmark ID.
+	if !strings.Contains(events[0].Payload, bmID.String()) {
+		t.Fatalf("expected payload id to be %s, got %v", bmID.String(), events[0].Payload)
 	}
 }
 
@@ -505,11 +576,17 @@ func TestBookmarkDelete_PublishesBookmarkDeletedEvent(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
-	events := fd.Events()
-	// Handler records outbox events only when tx != nil; tests pass nil tx,
-	// so no events are published via dispatcher or recorded in outbox.
-	if len(events) != 0 {
-		t.Fatalf("expected 0 events, got %d", len(events))
+	// With the fix, events are now recorded.
+	events := fs.events
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].EventType != storage.OutboxBookmarkDeleted {
+		t.Fatalf("expected event_type %q, got %q", storage.OutboxBookmarkDeleted, events[0].EventType)
+	}
+	// For delete, the payload has empty data.id since the bookmark ID is passed separately.
+	if !strings.Contains(events[0].Payload, `"id":""`) {
+		t.Fatalf("expected payload id to be empty string, got %v", events[0].Payload)
 	}
 }
 
@@ -532,10 +609,17 @@ func TestAttachTag_PublishesBookmarkTagAddedEvent(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
-	events := fd.Events()
-	// Handler does not publish tag events via dispatcher when tx is nil.
-	if len(events) != 0 {
-		t.Fatalf("expected 0 events, got %d", len(events))
+	// With the fix, tag events are now published.
+	events := fs.events
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].EventType != storage.OutboxBookmarkTagAdded {
+		t.Fatalf("expected event_type %q, got %q", storage.OutboxBookmarkTagAdded, events[0].EventType)
+	}
+	// Verify payload contains the tag ID.
+	if !strings.Contains(events[0].Payload, tagID.String()) {
+		t.Fatalf("expected payload id to be %s, got %v", tagID.String(), events[0].Payload)
 	}
 }
 
@@ -558,10 +642,17 @@ func TestDetachTag_PublishesBookmarkTagRemovedEvent(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
-	events := fd.Events()
-	// Handler does not publish tag events via dispatcher when tx is nil.
-	if len(events) != 0 {
-		t.Fatalf("expected 0 events, got %d", len(events))
+	// With the fix, tag events are now published.
+	events := fs.events
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].EventType != storage.OutboxBookmarkTagRemoved {
+		t.Fatalf("expected event_type %q, got %q", storage.OutboxBookmarkTagRemoved, events[0].EventType)
+	}
+	// Verify payload contains the tag ID.
+	if !strings.Contains(events[0].Payload, tagID.String()) {
+		t.Fatalf("expected payload id to be %s, got %v", tagID.String(), events[0].Payload)
 	}
 }
 

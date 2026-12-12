@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -164,5 +165,77 @@ func TestDeleteBookmark_IDOR(t *testing.T) {
 	// Alice's bookmark must still exist.
 	if _, err := testStore.GetBookmarkByID(ctx, alice.ID, aliceBookmark.ID); err != nil {
 		t.Fatalf("alice's bookmark was deleted: %v", err)
+	}
+}
+
+func TestCreateBookmark_WithNilTx_AtomicallyWritesBookmarkAndOutbox(t *testing.T) {
+	cleanTables(t)
+
+	// Ensure outbox_events is clean before the test to avoid reading
+	// residual rows from previous test executions.
+	_, err := testDB.ExecContext(context.Background(),
+		`DELETE FROM outbox_events`)
+	if err != nil {
+		t.Fatalf("clean outbox_events: %v", err)
+	}
+
+	ctx := context.Background()
+	user := mustCreateUser(t, "bm7@example.com")
+
+	b, err := testStore.CreateBookmark(ctx, nil, user.ID, "https://example.com", "Example")
+	if err != nil {
+		t.Fatalf("CreateBookmark: %v", err)
+	}
+	if b.ID == uuid.Nil {
+		t.Fatal("bookmark ID is nil")
+	}
+	if b.UserID != user.ID {
+		t.Fatalf("UserID = %v, want %v", b.UserID, user.ID)
+	}
+	if b.URL != "https://example.com" {
+		t.Fatalf("URL = %q", b.URL)
+	}
+
+	// Verify the outbox event was inserted atomically.
+	events, err := testDB.QueryContext(ctx, `
+		SELECT id, event_type, payload, created_at
+		FROM outbox_events
+		WHERE event_type = $1
+	`, OutboxBookmarkCreated)
+	if err != nil {
+		t.Fatalf("query outbox_events: %v", err)
+	}
+	defer events.Close()
+	if !events.Next() {
+		t.Fatal("expected 1 outbox event for bookmark.created, got 0")
+	}
+	var id, eventType, payload, createdAtString string
+	if err := events.Scan(&id, &eventType, &payload, &createdAtString); err != nil {
+		t.Fatalf("scan outbox event: %v", err)
+	}
+	if eventType != OutboxBookmarkCreated {
+		t.Fatalf("expected event_type %q, got %q", OutboxBookmarkCreated, eventType)
+	}
+	// Payload should contain the bookmark ID.
+	if !strings.Contains(payload, `"id":"`+b.ID.String()+`"`) {
+		t.Fatalf("expected payload to contain bookmark ID %q, got %q", b.ID.String(), payload)
+	}
+	if events.Next() {
+		t.Fatal("expected exactly 1 outbox event, got more than 1")
+	}
+
+	// Also verify the bookmark exists.
+	got, err := testStore.GetBookmarkByID(ctx, user.ID, b.ID)
+	if err != nil {
+		t.Fatalf("GetBookmarkByID after create: %v", err)
+	}
+	if got.ID != b.ID {
+		t.Fatalf("ID mismatch: got %v, want %v", got.ID, b.ID)
+	}
+	if got.URL != b.URL {
+		t.Fatalf("URL mismatch: got %q, want %q", got.URL, b.URL)
+	}
+	if got.Title != "Example" {
+		t.Fatalf("Title mismatch: got %q, want %q", got.Title, "Example")
 	}
 }

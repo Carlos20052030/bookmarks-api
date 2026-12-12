@@ -15,7 +15,8 @@ const outboxTagDeleted = "tag.deleted"
 
 // CreateTag inserts a new tag for the user. Returns ErrTagNameTaken when
 // the user already has a tag with the same name.
-// If tx is provided, the operation and outbox event recording happen within the same transaction.
+// The mutation and outbox insert happen within the same transaction.
+// If tx is provided, it is used; if nil, a new transaction is opened internally.
 func (s *Store) CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, name string) (domain.Tag, error) {
 	const q = `
 		INSERT INTO tags (user_id, name)
@@ -23,26 +24,41 @@ func (s *Store) CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, nam
 		RETURNING id, user_id, name, created_at
 	`
 	var tag domain.Tag
-	var err error
-	if tx != nil {
-		err = tx.QueryRowContext(ctx, q, userID, name).Scan(
-			&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
-		)
-	} else {
-		err = s.db.QueryRowContext(ctx, q, userID, name).Scan(
-			&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
-		)
+	newTx := false
+	if tx == nil {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return domain.Tag{}, fmt.Errorf("begin transaction: %w", err)
+		}
+		newTx = true
+		defer tx.Rollback()
 	}
+
+	err := tx.QueryRowContext(ctx, q, userID, name).Scan(
+		&tag.ID, &tag.UserID, &tag.Name, &tag.CreatedAt,
+	)
 	if err != nil {
+		if newTx {
+			tx.Rollback()
+		}
 		if isUniqueViolation(err) {
 			return domain.Tag{}, ErrTagNameTaken
 		}
 		return domain.Tag{}, fmt.Errorf("create tag: %w", err)
 	}
+
 	// Record event in outbox within the same transaction.
-	if tx != nil {
-		if err := s.insertTagRecordEvent(ctx, tx, tag.ID, userID, outboxTagCreated); err != nil {
-			return domain.Tag{}, fmt.Errorf("record tag created event: %w", err)
+	if err := s.insertTagRecordEvent(ctx, tx, tag.ID, userID, outboxTagCreated); err != nil {
+		if newTx {
+			tx.Rollback()
+		}
+		return domain.Tag{}, fmt.Errorf("record tag created event: %w", err)
+	}
+
+	if newTx {
+		if err := tx.Commit(); err != nil {
+			return domain.Tag{}, fmt.Errorf("commit transaction: %w", err)
 		}
 	}
 	return tag, nil
@@ -110,16 +126,24 @@ func (s *Store) GetTagByID(ctx context.Context, userID, id uuid.UUID) (domain.Ta
 
 // DeleteTag removes a tag owned by the user.
 // Returns ErrNotFound if no matching row was deleted.
-// If tx is provided, the operation and outbox event recording happen within the same transaction.
+// The mutation and outbox insert happen within the same transaction.
+// If tx is provided, it is used; if nil, a new transaction is opened internally.
 func (s *Store) DeleteTag(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID) error {
 	const q = `DELETE FROM tags WHERE id = $1 AND user_id = $2`
 	var res sql.Result
 	var err error
-	if tx != nil {
-		res, err = tx.ExecContext(ctx, q, id, userID)
-	} else {
-		res, err = s.db.ExecContext(ctx, q, id, userID)
+	newTx := false
+	if tx == nil {
+		var beginErr error
+		tx, beginErr = s.db.BeginTx(ctx, nil)
+		if beginErr != nil {
+			return fmt.Errorf("begin transaction: %w", beginErr)
+		}
+		newTx = true
+		defer tx.Rollback()
 	}
+
+	res, err = tx.ExecContext(ctx, q, id, userID)
 	if err != nil {
 		return fmt.Errorf("delete tag: %w", err)
 	}
@@ -130,10 +154,15 @@ func (s *Store) DeleteTag(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID)
 	if n == 0 {
 		return ErrNotFound
 	}
+
 	// Record event in outbox within the same transaction.
-	if tx != nil {
-		if err := s.insertTagRecordEvent(ctx, tx, id, userID, outboxTagDeleted); err != nil {
-			return fmt.Errorf("record tag deleted event: %w", err)
+	if err := s.insertTagRecordEvent(ctx, tx, id, userID, outboxTagDeleted); err != nil {
+		return fmt.Errorf("record tag deleted event: %w", err)
+	}
+
+	if newTx {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit transaction: %w", err)
 		}
 	}
 	return nil
