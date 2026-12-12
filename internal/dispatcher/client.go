@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -21,7 +22,7 @@ type Event struct {
 // Publisher is the interface for publishing events.
 // This allows using a fake implementation in tests.
 type Publisher interface {
-	Publish(Event)
+	Publish(Event) error
 }
 
 // Client sends events asynchronously so the main API request is never blocked.
@@ -55,12 +56,14 @@ func NewClient(url, token string) *Client {
 }
 
 // Publish attempts to enqueue an event. If the channel is full, it drops
-// the event and logs a warning. It never blocks the caller.
-func (c *Client) Publish(evt Event) {
+// the event and returns an error. It never blocks the caller.
+func (c *Client) Publish(evt Event) error {
 	select {
 	case c.events <- evt:
+		return nil
 	default:
 		slog.Warn("dispatcher queue full, dropping event", "event_id", evt.ID, "type", evt.Type)
+		return fmt.Errorf("dispatcher queue full, event dropped: %s", evt.ID)
 	}
 }
 

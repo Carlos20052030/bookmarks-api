@@ -27,10 +27,11 @@ type fakeDispatcher struct {
 	events []dispatcher.Event
 }
 
-func (f *fakeDispatcher) Publish(evt dispatcher.Event) {
+func (f *fakeDispatcher) Publish(evt dispatcher.Event) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, evt)
+	return nil
 }
 
 func (f *fakeDispatcher) Events() []dispatcher.Event {

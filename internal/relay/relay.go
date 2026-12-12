@@ -23,7 +23,7 @@ type EventPayload struct {
 
 // Publisher defines the interface for publishing events to a transport.
 type Publisher interface {
-	Publish(evt dispatcher.Event)
+	Publish(evt dispatcher.Event) error
 	Close()
 }
 
@@ -42,9 +42,13 @@ func NewRedisPublisher(disp *dispatcher.Client) *RedisPublisher {
 	}
 }
 
-// Publish publishes an event.
-func (p *RedisPublisher) Publish(evt dispatcher.Event) {
-	p.client.Publish(evt)
+// Publish publishes an event. Returns an error if the dispatcher could not
+// enqueue the event (e.g. queue full).
+func (p *RedisPublisher) Publish(evt dispatcher.Event) error {
+	if err := p.client.Publish(evt); err != nil {
+		return fmt.Errorf("dispatcher queue full, event dropped: %s", evt.ID)
+	}
+	return nil
 }
 
 // Close stops the publisher.
@@ -118,25 +122,27 @@ func (r *Relay) pollAndPublish(ctx context.Context) {
 		var id, eventType, payload string
 		var createdAt time.Time
 		if err := rows.Scan(&id, &eventType, &payload, &createdAt); err != nil {
-			slog.Error("relay: failed to scan outbox event", "err", err)
+			slog.Error("relay: failed to scan outbox event", "err", err, "event_id", id)
 			continue
 		}
 
-		// Parse the payload into an dispatcher.Event.
+		// Parse the payload into a dispatcher.Event.
 		var evt dispatcher.Event
 		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
 			slog.Error("relay: failed to unmarshal event payload", "err", err, "event_id", id)
-			// Mark as published even on failure to avoid retry loop.
-			_, _ = r.db.ExecContext(ctx, `
-				UPDATE outbox_events SET published_at = NOW() WHERE id = $1
-			`, id)
+			// Do NOT mark as published on parse failure — the event will be retried.
 			continue
 		}
 
 		// Publish the event.
-		r.publisher.Publish(evt)
+		publishErr := r.publisher.Publish(evt)
+		if publishErr != nil {
+			slog.Error("relay: failed to publish event", "err", publishErr, "event_id", id)
+			// Do NOT mark as published on send failure — the event will be retried.
+			continue
+		}
 
-		// Mark the event as published.
+		// Mark the event as published only after successful publication.
 		_, err = r.db.ExecContext(ctx, `
 			UPDATE outbox_events SET published_at = NOW() WHERE id = $1
 		`, id)
