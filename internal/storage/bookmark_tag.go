@@ -52,7 +52,7 @@ func (s *Store) AttachTag(ctx context.Context, tx *sql.Tx, userID, bookmarkID, t
 	}
 	// Record event in outbox within the same transaction.
 	if tx != nil {
-		if err := s.createTagEvent(ctx, tx, tagID, userID, outboxTagAdded); err != nil {
+		if err := s.insertOutboxEvent(ctx, tx, outboxTagAdded, userID, map[string]any{"id": tagID.String()}); err != nil {
 			return fmt.Errorf("record tag added event: %w", err)
 		}
 	}
@@ -94,26 +94,13 @@ func (s *Store) DetachTag(ctx context.Context, tx *sql.Tx, userID, bookmarkID, t
 	}
 	// Record event in outbox within the same transaction.
 	if tx != nil {
-		if err := s.createTagEvent(ctx, tx, tagID, userID, outboxTagRemoved); err != nil {
+		if err := s.insertOutboxEvent(ctx, tx, outboxTagRemoved, userID, map[string]any{"id": tagID.String()}); err != nil {
 			return fmt.Errorf("record tag removed event: %w", err)
 		}
 	}
 	return nil
 }
 
-// createTagEvent inserts an outbox event for tag add/remove operations.
-func (s *Store) createTagEvent(ctx context.Context, tx *sql.Tx, tagID uuid.UUID, userID uuid.UUID, eventType string) error {
-	const q = `
-		INSERT INTO outbox_events (id, event_type, payload, created_at)
-		VALUES ($1, $2, $3, NOW())
-	`
-	eventID := uuid.NewString()
-	// Include tag data in the payload as expected by the webhook-dispatcher.
-	// The payload contains a "data" map with the tag details.
-	payload := fmt.Sprintf(`{"data":{"id":"%s"}}`, tagID)
-	_, err := tx.ExecContext(ctx, q, eventID, eventType, payload)
-	return err
-}
 
 // ListBookmarkTags returns all tags attached to a bookmark. The bookmark
 // and the tags must belong to the user.

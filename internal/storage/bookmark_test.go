@@ -2,11 +2,14 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+
+	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 )
 
 func TestCreateBookmark_Success(t *testing.T) {
@@ -237,5 +240,60 @@ func TestCreateBookmark_WithNilTx_AtomicallyWritesBookmarkAndOutbox(t *testing.T
 	}
 	if got.Title != "Example" {
 		t.Fatalf("Title mismatch: got %q, want %q", got.Title, "Example")
+	}
+}
+
+func TestDeleteBookmark_OutboxEventPayload(t *testing.T) {
+	cleanTables(t)
+
+	ctx := context.Background()
+	user := mustCreateUser(t, "bm-test@example.com")
+	created, err := testStore.CreateBookmark(ctx, nil, user.ID, "https://example.com", "Test")
+	if err != nil {
+		t.Fatalf("CreateBookmark: %v", err)
+	}
+
+	// Delete the bookmark and verify it succeeds.
+	if err := testStore.DeleteBookmark(ctx, nil, user.ID, created.ID); err != nil {
+		t.Fatalf("DeleteBookmark: %v", err)
+	}
+
+	// Query the outbox event for bookmark.deleted.
+	events, err := testDB.QueryContext(ctx, `
+		SELECT id, event_type, payload, created_at
+		FROM outbox_events
+		WHERE event_type = $1
+	`, OutboxBookmarkDeleted)
+	if err != nil {
+		t.Fatalf("query outbox_events: %v", err)
+	}
+	defer events.Close()
+	if !events.Next() {
+		t.Fatal("expected 1 outbox event for bookmark.deleted, got 0")
+	}
+	var id, eventType, payload, createdAtString string
+	if err := events.Scan(&id, &eventType, &payload, &createdAtString); err != nil {
+		t.Fatalf("scan outbox event: %v", err)
+	}
+	if eventType != OutboxBookmarkDeleted {
+		t.Fatalf("expected event_type %q, got %q", OutboxBookmarkDeleted, eventType)
+	}
+
+	// Unmarshal the payload into dispatcher.Event and verify fields.
+	var evt dispatcher.Event
+	if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+		t.Fatalf("unmarshal dispatcher event: %v", err)
+	}
+	if evt.ID == "" {
+		t.Fatal("expected dispatcher.Event.ID to be non-empty")
+	}
+	if evt.Type == "" {
+		t.Fatal("expected dispatcher.Event.Type to be non-empty")
+	}
+	if evt.UserID == "" {
+		t.Fatal("expected dispatcher.Event.UserID to be non-empty")
+	}
+	if evt.OccurredAt.IsZero() {
+		t.Fatal("expected dispatcher.Event.OccurredAt to be non-empty")
 	}
 }

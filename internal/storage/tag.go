@@ -49,7 +49,7 @@ func (s *Store) CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, nam
 	}
 
 	// Record event in outbox within the same transaction.
-	if err := s.insertTagRecordEvent(ctx, tx, tag.ID, userID, outboxTagCreated); err != nil {
+	if err := s.insertOutboxEvent(ctx, tx, outboxTagCreated, userID, map[string]any{"id": tag.ID}); err != nil {
 		if newTx {
 			tx.Rollback()
 		}
@@ -64,19 +64,6 @@ func (s *Store) CreateTag(ctx context.Context, tx *sql.Tx, userID uuid.UUID, nam
 	return tag, nil
 }
 
-// insertTagRecordEvent inserts an outbox event for tag create/delete operations.
-func (s *Store) insertTagRecordEvent(ctx context.Context, tx *sql.Tx, tagID uuid.UUID, userID uuid.UUID, eventType string) error {
-	const q = `
-		INSERT INTO outbox_events (id, event_type, payload, created_at)
-		VALUES ($1, $2, $3, NOW())
-	`
-	eventID := uuid.NewString()
-	// Include tag data in the payload as expected by the webhook-dispatcher.
-	// The payload contains a "data" map with the tag ID.
-	payload := fmt.Sprintf(`{"data":{"id":"%s"}}`, tagID)
-	_, err := tx.ExecContext(ctx, q, eventID, eventType, payload)
-	return err
-}
 
 // ListTags returns all tags owned by the user, ordered by name.
 func (s *Store) ListTags(ctx context.Context, userID uuid.UUID) ([]domain.Tag, error) {
@@ -156,7 +143,7 @@ func (s *Store) DeleteTag(ctx context.Context, tx *sql.Tx, userID, id uuid.UUID)
 	}
 
 	// Record event in outbox within the same transaction.
-	if err := s.insertTagRecordEvent(ctx, tx, id, userID, outboxTagDeleted); err != nil {
+	if err := s.insertOutboxEvent(ctx, tx, outboxTagDeleted, userID, map[string]any{"id": id}); err != nil {
 		return fmt.Errorf("record tag deleted event: %w", err)
 	}
 

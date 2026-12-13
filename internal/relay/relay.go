@@ -134,6 +134,17 @@ func (r *Relay) pollAndPublish(ctx context.Context) {
 			continue
 		}
 
+		// Apply fallbacks if fields are empty/zero.
+		if evt.ID == "" {
+			evt.ID = id
+		}
+		if evt.Type == "" {
+			evt.Type = eventType
+		}
+		if evt.OccurredAt.IsZero() {
+			evt.OccurredAt = createdAt
+		}
+
 		// Publish the event.
 		publishErr := r.publisher.Publish(evt)
 		if publishErr != nil {

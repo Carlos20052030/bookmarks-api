@@ -10,7 +10,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const outboxBookmarkCreated = "bookmark.created"
+const (
+	outboxBookmarkCreated = "bookmark.created"
+	outboxBookmarkUpdated = "bookmark.updated"
+)
 
 // OutboxEvent represents an event that would be inserted into outbox_events.
 type OutboxEvent struct {
@@ -60,7 +63,7 @@ func (s *Store) CreateBookmark(ctx context.Context, tx *sql.Tx, userID uuid.UUID
 	}
 
 	// Record event in outbox within the same transaction.
-	if err := s.createBookmarkEvent(ctx, tx, b.ID, userID, b.URL, b.Title); err != nil {
+	if err := s.insertOutboxEvent(ctx, tx, outboxBookmarkCreated, userID, map[string]any{"id": b.ID.String(), "url": b.URL, "title": b.Title}); err != nil {
 		return domain.Bookmark{}, fmt.Errorf("record bookmark created event: %w", err)
 	}
 
@@ -72,19 +75,6 @@ func (s *Store) CreateBookmark(ctx context.Context, tx *sql.Tx, userID uuid.UUID
 	return b, nil
 }
 
-// createBookmarkEvent inserts an outbox event for a bookmark creation.
-func (s *Store) createBookmarkEvent(ctx context.Context, tx *sql.Tx, bookmarkID uuid.UUID, userID uuid.UUID, url, title string) error {
-	const q = `
-		INSERT INTO outbox_events (id, event_type, payload, created_at)
-		VALUES ($1, $2, $3, NOW())
-	`
-	eventID := uuid.NewString()
-	// Include bookmark data in the payload as expected by the webhook-dispatcher.
-	// The payload contains a "data" map with the bookmark details.
-	payload := fmt.Sprintf(`{"data":{"id":"%s","url":"%s","title":"%s"}}`, bookmarkID, url, title)
-	_, err := tx.ExecContext(ctx, q, eventID, outboxBookmarkCreated, payload)
-	return err
-}
 
 // GetBookmarkByID returns the bookmark with the given ID, scoped to the user. Returns ErrNotFound if the row does not exist or belongs to
 // another user — the two cases are intentionally indistinguishable.
@@ -185,7 +175,7 @@ func (s *Store) UpdateBookmark(ctx context.Context, tx *sql.Tx, userID, id uuid.
 	}
 
 	// Record event in outbox within the same transaction.
-	if err := s.createBookmarkEvent(ctx, tx, b.ID, userID, b.URL, b.Title); err != nil {
+	if err := s.insertOutboxEvent(ctx, tx, outboxBookmarkUpdated, userID, map[string]any{"id": b.ID.String(), "url": b.URL, "title": b.Title}); err != nil {
 		return domain.Bookmark{}, fmt.Errorf("record bookmark updated event: %w", err)
 	}
 
@@ -229,16 +219,7 @@ func (s *Store) DeleteBookmark(ctx context.Context, tx *sql.Tx, userID, id uuid.
 	}
 
 	// Record event in outbox within the same transaction.
-	// Use OutboxBookmarkDeleted event type instead of createBookmarkEvent
-	// which uses outboxBookmarkCreated.
-	const deleteEventType = "bookmark.deleted"
-	eventID := uuid.NewString()
-	payload := fmt.Sprintf(`{"data":{"id":"%s","url":"%s","title":"%s"}}`, id, "", "")
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO outbox_events (id, event_type, payload, created_at)
-		VALUES ($1, $2, $3, NOW())
-	`, eventID, deleteEventType, payload)
-	if err != nil {
+	if err := s.insertOutboxEvent(ctx, tx, OutboxBookmarkDeleted, userID, map[string]any{"id": id.String(), "url": "", "title": ""}); err != nil {
 		return fmt.Errorf("record bookmark deleted event: %w", err)
 	}
 
