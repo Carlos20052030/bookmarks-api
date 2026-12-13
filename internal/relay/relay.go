@@ -63,6 +63,7 @@ type Relay struct {
 	publisher Publisher
 	stopped   chan struct{}
 	waitGroup sync.WaitGroup
+	stopOnce  sync.Once
 }
 
 // NewRelay creates a new Relay that polls the outbox table and publishes
@@ -86,6 +87,8 @@ func (r *Relay) Start(ctx context.Context) {
 			select {
 			case <-r.stopped:
 				return
+			case <-ctx.Done():
+				return
 			case <-ticker.C:
 				r.pollAndPublish(ctx)
 			}
@@ -94,8 +97,11 @@ func (r *Relay) Start(ctx context.Context) {
 }
 
 // Stop signals the relay to stop and waits for it to finish.
+// It is safe to call Stop() multiple times; the channel is closed only once.
 func (r *Relay) Stop() {
-	close(r.stopped)
+	r.stopOnce.Do(func() {
+		close(r.stopped)
+	})
 	r.waitGroup.Wait()
 }
 

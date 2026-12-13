@@ -80,6 +80,7 @@ func main() {
 	// Initialize the relay for outbox event publication.
 	relay := relay.NewRelay(db, relay.NewRedisPublisher(dispClient))
 	relay.Start(ctx)
+	defer relay.Stop()
 
 	// Periodically cleanup old published events (once per minute).
 	cleanupTicker := time.NewTicker(60 * time.Second)
