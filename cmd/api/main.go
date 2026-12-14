@@ -74,7 +74,7 @@ func main() {
 	}
 
 	authHandler := handler.NewAuthHandler(store, emailClient, cfg.JWT.Secret, slog.Default())
-	bookmarkHandler := handler.NewBookmarkHandler(store, titleFetcher, dispClient, slog.Default())
+	bookmarkHandler := handler.NewBookmarkHandler(store, titleFetcher, slog.Default())
 	tagHandler := handler.NewTagHandler(store, slog.Default())
 
 	// Initialize the relay for outbox event publication.

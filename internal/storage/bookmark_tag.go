@@ -9,9 +9,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const outboxTagAdded = "bookmark.tag_added"
-const outboxTagRemoved = "bookmark.tag_removed"
-
 // AttachTag links a bookmark to a tag. Both must belong to the same user.
 // Attaching an already-attached pair is a no-op (idempotent).
 // Returns ErrNotFound if either resource is not owned by the user.
@@ -52,7 +49,7 @@ func (s *Store) AttachTag(ctx context.Context, tx *sql.Tx, userID, bookmarkID, t
 	}
 	// Record event in outbox within the same transaction.
 	if tx != nil {
-		if err := s.insertOutboxEvent(ctx, tx, outboxTagAdded, userID, map[string]any{"id": tagID.String()}); err != nil {
+		if err := s.insertOutboxEvent(ctx, tx, OutboxBookmarkTagAdded, userID, map[string]any{"id": tagID.String()}); err != nil {
 			return fmt.Errorf("record tag added event: %w", err)
 		}
 	}
@@ -94,7 +91,7 @@ func (s *Store) DetachTag(ctx context.Context, tx *sql.Tx, userID, bookmarkID, t
 	}
 	// Record event in outbox within the same transaction.
 	if tx != nil {
-		if err := s.insertOutboxEvent(ctx, tx, outboxTagRemoved, userID, map[string]any{"id": tagID.String()}); err != nil {
+		if err := s.insertOutboxEvent(ctx, tx, OutboxBookmarkTagRemoved, userID, map[string]any{"id": tagID.String()}); err != nil {
 			return fmt.Errorf("record tag removed event: %w", err)
 		}
 	}

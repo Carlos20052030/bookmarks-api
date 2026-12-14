@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -45,12 +44,11 @@ type Fetcher interface {
 type BookmarkHandler struct {
 	store      BookmarkStore
 	fetcher    Fetcher
-	dispatcher dispatcher.Publisher
 	logger     *slog.Logger
 }
 
-func NewBookmarkHandler(store BookmarkStore, fetcher Fetcher, disp dispatcher.Publisher, logger *slog.Logger) *BookmarkHandler {
-	return &BookmarkHandler{store: store, fetcher: fetcher, dispatcher: disp, logger: logger}
+func NewBookmarkHandler(store BookmarkStore, fetcher Fetcher, logger *slog.Logger) *BookmarkHandler {
+	return &BookmarkHandler{store: store, fetcher: fetcher, logger: logger}
 }
 
 // --- request / response types ---

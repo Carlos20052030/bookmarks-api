@@ -205,15 +205,17 @@ func (f *fakeBookmarkStore) DetachTag(_ context.Context, _ *sql.Tx, _, bookmarkI
 }
 
 func newTestBookmarkHandler(fs *fakeBookmarkStore) *BookmarkHandler {
-	return NewBookmarkHandler(fs, &fakeFetcher{}, nil, discardLogger())
+	return NewBookmarkHandler(fs, &fakeFetcher{}, discardLogger())
 }
 
 func newTestBookmarkHandlerWithFetcher(fs *fakeBookmarkStore, ff *fakeFetcher) *BookmarkHandler {
-	return NewBookmarkHandler(fs, ff, nil, discardLogger())
+	return NewBookmarkHandler(fs, ff, discardLogger())
 }
 
 func newTestBookmarkHandlerWithDispatcher(fs *fakeBookmarkStore, fd *fakeDispatcher) *BookmarkHandler {
-	return NewBookmarkHandler(fs, &fakeFetcher{}, fd, discardLogger())
+	// dispatcher is no longer used by BookmarkHandler;
+	// events are recorded via the store -> outbox -> relay.
+	return NewBookmarkHandler(fs, &fakeFetcher{}, discardLogger())
 }
 
 // --- CRUD tests ---
@@ -659,11 +661,11 @@ func TestDetachTag_PublishesBookmarkTagRemovedEvent(t *testing.T) {
 
 func TestDispatcherFailureDoesNotBreakHTTP(t *testing.T) {
 	// Test that dispatcher failures don't break the main HTTP operation
+	// (the handler no longer holds a dispatcher reference; events flow via Store -> outbox -> Relay)
 	userID := uuid.New()
 	bmID := uuid.New()
 	fs := &fakeBookmarkStore{bookmark: domain.Bookmark{ID: bmID, URL: "https://x.com", Title: "X"}}
-	// nil dispatcher simulates a failure
-	h := NewBookmarkHandler(fs, &fakeFetcher{}, nil, discardLogger())
+	h := NewBookmarkHandler(fs, &fakeFetcher{}, discardLogger())
 
 	req := httptest.NewRequest(http.MethodPost, "/bookmarks", bytes.NewBufferString(`{"url":"https://x.com","title":"X"}`))
 	req.Header.Set("Content-Type", "application/json")
