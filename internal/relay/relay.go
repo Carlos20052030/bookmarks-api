@@ -112,11 +112,12 @@ func (r *Relay) CleanupOldEvents(ctx context.Context) error {
 
 // pollAndPublish polls for unpublished events and publishes them.
 func (r *Relay) pollAndPublish(ctx context.Context) {
-	// Query for events not yet published.
+	// Query for events not yet published, ordered by creation time with a limit.
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, event_type, payload, created_at
 		FROM outbox_events
 		WHERE published_at IS NULL
+		ORDER BY created_at ASC LIMIT 25
 	`)
 	if err != nil {
 		slog.Error("relay: failed to query outbox events", "err", err)

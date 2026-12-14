@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"sync"
 	"time"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/quota"
@@ -85,7 +86,10 @@ func main() {
 	// Periodically cleanup old published events (once per minute).
 	cleanupTicker := time.NewTicker(60 * time.Second)
 	defer cleanupTicker.Stop()
+	var cleanupWg sync.WaitGroup
+	cleanupWg.Add(1)
 	go func() {
+		defer cleanupWg.Done()
 		for {
 			select {
 			case <-ctx.Done():
@@ -127,6 +131,9 @@ func main() {
 		slog.Error("server", "err", err)
 		os.Exit(1)
 	}
+
+	// Wait for the cleanup goroutine to finish before shutdown.
+	cleanupWg.Wait()
 
 	slog.Info("shutdown complete")
 }
