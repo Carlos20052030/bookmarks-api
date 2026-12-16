@@ -14,6 +14,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// WebhookCounter defines the interface for counting user webhooks.
+// Implementations can fetch the real count from an external service or
+// return a stored value.
+type WebhookCounter interface {
+	CountUserWebhooks(ctx context.Context, userID string) (int, error)
+}
+
 // QuotaServiceInterface defines the interface for quota checking
 type QuotaServiceInterface interface {
 	GetCurrentUsage(userID string) quota.UserUsage
@@ -40,17 +47,25 @@ type UsageLimit struct {
 }
 
 type Handler struct {
-	quotaSvc QuotaServiceInterface
-	db       DBInterface
-	logger   *slog.Logger
+	quotaSvc       QuotaServiceInterface
+	db             DBInterface
+	logger         *slog.Logger
+	webhookCounter WebhookCounter
 }
 
 func NewHandler(quotaSvc QuotaServiceInterface, db DBInterface) *Handler {
 	return &Handler{
-		quotaSvc: quotaSvc,
-		db:       db,
-		logger:   slog.Default().With("component", "usage-api"),
+		quotaSvc:       quotaSvc,
+		db:             db,
+		logger:         slog.Default().With("component", "usage-api"),
+		webhookCounter: nil,
 	}
+}
+
+// WithWebhookCounter sets the WebhookCounter on the Handler.
+// If not set, the handler falls back to the stored webhook count from the database.
+func (h *Handler) WithWebhookCounter(wc WebhookCounter) {
+	h.webhookCounter = wc
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +81,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get user billing info from database
+	// Get user billing info from database (webhook count as fallback)
 	plan, _, periodEnd, webhookCount, err := h.db.GetUserBillingInfo(r.Context(), userID.String())
 	if err != nil {
 		h.logger.Error("failed to get user billing info", "error", err, "user_id", userID)
@@ -80,6 +95,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Get plan quotas
 	quotas := domain.QuotasFor(plan)
 
+	// Try to get the real webhook count from the dispatcher (internal service)
+	// Fall back to the stored value only if there's an error (logging Warn)
+	var realWebhookCount int
+	if h.webhookCounter != nil {
+		count, err := h.webhookCounter.CountUserWebhooks(r.Context(), userID.String())
+		if err != nil {
+			h.logger.Warn("failed to get real webhook count from dispatcher, using stored value", "error", err, "user_id", userID)
+			realWebhookCount = webhookCount
+		} else {
+			realWebhookCount = count
+		}
+	} else {
+		realWebhookCount = webhookCount
+	}
+
 	// Build response
 	resp := UsageResponse{
 		Plan:               plan.String(),
@@ -90,7 +120,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Limit: quotas.MaxRequestsPerPeriod,
 		},
 		Webhooks: UsageLimit{
-			Used:  webhookCount,
+			Used:  realWebhookCount,
 			Limit: quotas.MaxWebhooks,
 		},
 	}

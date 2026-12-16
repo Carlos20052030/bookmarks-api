@@ -120,6 +120,7 @@ func main() {
 		contactHandler, // Pass the contact handler to the server
 		store,          // Pass store for API Key auth
 		quotaSvc,       // Pass quota service for billing
+		dispClient,     // Pass dispatcher client for webhook count
 		db,             // Pass db for webhook handler
 		cfg.JWT.Secret,
 		loginLimiter,

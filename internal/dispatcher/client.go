@@ -96,7 +96,7 @@ func (c *Client) send(evt Event) {
 		slog.Error("dispatcher request failed", "err", err, "event_id", evt.ID)
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	// We log non-2xx responses but don't retry. The dispatcher is fire-and-forget
 	// from the Bookmarks API's perspective.
@@ -108,4 +108,34 @@ func (c *Client) send(evt Event) {
 // Close stops the workers gracefully.
 func (c *Client) Close() {
 	close(c.events)
+}
+
+// CountUserWebhooks returns the number of webhooks for a user by calling
+// the dispatcher's internal API. It uses a 2-second timeout.
+func (c *Client) CountUserWebhooks(ctx context.Context, userID string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+"/internal/users/"+userID+"/webhooks/count", nil)
+	if err != nil {
+		return 0, fmt.Errorf("failed to create count webhooks request: %w", err)
+	}
+
+	req.Header.Set("X-Ingest-Token", c.token)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("dispatcher count webhooks request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != 200 {
+		return 0, fmt.Errorf("dispatcher returned non-200 status: %s", resp.Status)
+	}
+
+	var count struct {
+		Count int `json:"count"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&count); err != nil {
+		return 0, fmt.Errorf("failed to decode count response: %w", err)
+	}
+
+	return count.Count, nil
 }
