@@ -422,29 +422,53 @@ func (h *Handler) handleCustomerSubscriptionUpdated(event stripe.Event) error {
 	cancelAtPeriodEnd := subscription.CancelAtPeriodEnd
 	cancelAt := subscription.CancelAt
 
-	// Determine the period end time
+	// Determine the period end time, checking in order per Stripe API:
+	// 1. sub.CancelAt (if > 0) - the timestamp when subscription will cancel
+	// 2. sub.CurrentPeriodEnd (if > 0) - the current period end timestamp at root level
 	var periodEnd time.Time
-	if subscription.CurrentPeriodEnd > 0 {
+	if subscription.CancelAt > 0 {
+		periodEnd = time.Unix(subscription.CancelAt, 0)
+	} else if subscription.CurrentPeriodEnd > 0 {
 		periodEnd = time.Unix(subscription.CurrentPeriodEnd, 0)
 	}
 
-	h.logger.Info("subscription updated", "customer", customerID, "cancel_at_period_end", cancelAtPeriodEnd, "cancel_at", cancelAt, "period_end", periodEnd)
-
-	// Update the user's cancel_at_period_end status
-	if cancelAtPeriodEnd {
-		// Subscription is scheduled to cancel at period end
-		err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, true)
-		if err != nil {
-			h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
-			return err
+	// Only update current_period_end if periodEnd is not zero (to never overwrite
+	// a valid date with 0001-01-01)
+	if periodEnd.IsZero() {
+		h.logger.Info("subscription updated", "customer", customerID, "cancel_at_period_end", cancelAtPeriodEnd, "cancel_at", cancelAt, "period_end", periodEnd, "note", "periodEnd is zero, skipping user update")
+		// Still update the cancel_at_period_end status even if periodEnd is zero
+		if cancelAtPeriodEnd {
+			err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, true)
+			if err != nil {
+				h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+				return err
+			}
+		} else {
+			err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, false)
+			if err != nil {
+				h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+				return err
+			}
 		}
 	} else {
-		// Subscription is active and will not cancel at period end
-		// The cancel_at timestamp indicates when it will cancel, but status stays active until then
-		err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, false)
-		if err != nil {
-			h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
-			return err
+		h.logger.Info("subscription updated", "customer", customerID, "cancel_at_period_end", cancelAtPeriodEnd, "cancel_at", cancelAt, "period_end", periodEnd)
+
+		// Update the user's cancel_at_period_end status
+		if cancelAtPeriodEnd {
+			// Subscription is scheduled to cancel at period end
+			err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, true)
+			if err != nil {
+				h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+				return err
+			}
+		} else {
+			// Subscription is active and will not cancel at period end
+			// The cancel_at timestamp indicates when it will cancel, but status stays active until then
+			err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, false)
+			if err != nil {
+				h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+				return err
+			}
 		}
 	}
 
