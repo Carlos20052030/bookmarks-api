@@ -61,21 +61,22 @@ func isUniqueViolation(err error) bool {
 }
 
 // GetUserBillingInfo returns the billing information for a user.
-// Returns plan, subscription_status, current_period_end, webhook_count, and error.
-func (s *Store) GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, int, error) {
+// Returns plan, subscription_status, current_period_end, cancel_at_period_end, webhook_count, and error.
+func (s *Store) GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, bool, int, error) {
 	const q = `
-		SELECT plan, subscription_status, current_period_end
+		SELECT plan, subscription_status, current_period_end, cancel_at_period_end
 		FROM users
 		WHERE id = $1
 	`
 	var planStr, statusStr string
 	var periodEnd sql.NullTime
-	err := s.db.QueryRowContext(ctx, q, userID).Scan(&planStr, &statusStr, &periodEnd)
+	var cancelAtPeriodEnd bool
+	err := s.db.QueryRowContext(ctx, q, userID).Scan(&planStr, &statusStr, &periodEnd, &cancelAtPeriodEnd)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return domain.PlanFree, domain.SubscriptionStatusNone, sql.NullTime{}, 0, ErrNotFound
+			return domain.PlanFree, domain.SubscriptionStatusNone, sql.NullTime{}, false, 0, ErrNotFound
 		}
-		return domain.PlanFree, domain.SubscriptionStatusNone, sql.NullTime{}, 0, fmt.Errorf("get user billing info: %w", err)
+		return domain.PlanFree, domain.SubscriptionStatusNone, sql.NullTime{}, false, 0, fmt.Errorf("get user billing info: %w", err)
 	}
 
 	plan := domain.ParsePlanOrDefault(planStr)
@@ -97,5 +98,5 @@ func (s *Store) GetUserBillingInfo(ctx context.Context, userID string) (domain.P
 	// For now, return 0 since there's no webhooks table
 	webhookCount := 0
 
-	return plan, status, periodEnd, webhookCount, nil
+	return plan, status, periodEnd, cancelAtPeriodEnd, webhookCount, nil
 }

@@ -128,12 +128,12 @@ func (s *SQLiteStore) UpdateUserPlan(userID, plan, subscriptionStatus, stripeCus
 	return result.RowsAffected()
 }
 
-func (s *SQLiteStore) UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time) error {
+func (s *SQLiteStore) UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time, cancelAtPeriodEnd bool) error {
 	_, err := s.db.Exec(
 		`UPDATE users
-		 SET subscription_status = ?, current_period_end = ?
+		 SET subscription_status = ?, current_period_end = ?, cancel_at_period_end = ?
 		 WHERE stripe_customer_id = ?`,
-		subscriptionStatus, periodEnd, customerID,
+		subscriptionStatus, periodEnd, cancelAtPeriodEnd, customerID,
 	)
 	return err
 }
@@ -269,7 +269,8 @@ func createTestDB(t *testing.T) *sql.DB {
 			plan TEXT NOT NULL DEFAULT 'free',
 			subscription_status TEXT NOT NULL DEFAULT 'none',
 			stripe_customer_id TEXT,
-			current_period_end DATETIME
+			current_period_end DATETIME,
+			cancel_at_period_end BOOLEAN DEFAULT false
 		);
 	`)
 	if err != nil {
@@ -523,7 +524,7 @@ func TestWebhookHandler_OutOfOrderEvents(t *testing.T) {
 
 		// Simulate the handler processing the newer event
 		newPeriodEnd := now.Add(1 * time.Hour)
-		err = store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), newPeriodEnd)
+		err = store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), newPeriodEnd, false)
 		if err != nil {
 			t.Fatalf("failed to update user: %v", err)
 		}
@@ -582,7 +583,7 @@ func TestWebhookHandler_OutOfOrderEvents(t *testing.T) {
 
 		// Simulate processing the event for customer2
 		newPeriodEnd := now.Add(1 * time.Hour)
-		err = store.UpdateUserSubscriptionStatus(customer2, domain.SubscriptionStatusActive.String(), newPeriodEnd)
+		err = store.UpdateUserSubscriptionStatus(customer2, domain.SubscriptionStatusActive.String(), newPeriodEnd, false)
 		if err != nil {
 			t.Fatalf("failed to update user: %v", err)
 		}

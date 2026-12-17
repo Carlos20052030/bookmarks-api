@@ -27,8 +27,8 @@ type WebhookStore interface {
 	IsEventOutOfOrder(customerID string, eventCreatedAt time.Time) (bool, error)
 	// UpdateUserPlan updates the user's plan and subscription status.
 	UpdateUserPlan(userID string, plan, subscriptionStatus, stripeCustomerID string, periodEnd time.Time) (int64, error)
-	// UpdateUserSubscriptionStatus updates the user's subscription status and period end.
-	UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time) error
+	// UpdateUserSubscriptionStatus updates the user's subscription status, period end, and cancel_at_period_end.
+	UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time, cancelAtPeriodEnd bool) error
 	// UpdateUserSubscriptionStatusOnly updates only the subscription status.
 	UpdateUserSubscriptionStatusOnly(customerID, subscriptionStatus string) error
 	// UpdateUserToFree updates the user to free plan and cancels subscription.
@@ -106,12 +106,12 @@ func (s *PostgresStore) UpdateUserPlan(userID, plan, subscriptionStatus, stripeC
 	return result.RowsAffected()
 }
 
-func (s *PostgresStore) UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time) error {
+func (s *PostgresStore) UpdateUserSubscriptionStatus(customerID, subscriptionStatus string, periodEnd time.Time, cancelAtPeriodEnd bool) error {
 	_, err := s.db.Exec(
 		`UPDATE users
-		 SET subscription_status = $1, current_period_end = $2
-		 WHERE stripe_customer_id = $3`,
-		subscriptionStatus, periodEnd, customerID,
+		 SET subscription_status = $1, current_period_end = $2, cancel_at_period_end = $3
+		 WHERE stripe_customer_id = $4`,
+		subscriptionStatus, periodEnd, cancelAtPeriodEnd, customerID,
 	)
 	return err
 }
@@ -242,6 +242,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		processErr = h.handleInvoicePaymentFailed(event)
 	case "customer.subscription.deleted":
 		processErr = h.handleCustomerSubscriptionDeleted(event)
+	case "customer.subscription.updated":
+		processErr = h.handleCustomerSubscriptionUpdated(event)
 	default:
 		h.logger.Info("unhandled event type", "type", event.Type)
 	}
@@ -342,7 +344,7 @@ func (h *Handler) handleInvoicePaymentSucceeded(event stripe.Event) error {
 
 	periodEnd := time.Unix(invoice.PeriodEnd, 0)
 
-	err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd)
+	err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, false)
 
 	h.logger.Info("invoice payment succeeded", "customer", customerID, "period_end", periodEnd)
 	return err
@@ -404,4 +406,48 @@ func (h *Handler) handleCustomerSubscriptionDeleted(event stripe.Event) error {
 
 	h.logger.Info("subscription deleted", "customer", customerID, "cancel_at_period_end", subscription.CancelAtPeriodEnd)
 	return err
+}
+
+func (h *Handler) handleCustomerSubscriptionUpdated(event stripe.Event) error {
+	var subscription stripe.Subscription
+	if err := json.Unmarshal(event.Data.Raw, &subscription); err != nil {
+		return err
+	}
+
+	if subscription.Customer == nil {
+		return nil
+	}
+
+	customerID := subscription.Customer.ID
+	cancelAtPeriodEnd := subscription.CancelAtPeriodEnd
+	cancelAt := subscription.CancelAt
+
+	// Determine the period end time
+	var periodEnd time.Time
+	if subscription.CurrentPeriodEnd > 0 {
+		periodEnd = time.Unix(subscription.CurrentPeriodEnd, 0)
+	}
+
+	h.logger.Info("subscription updated", "customer", customerID, "cancel_at_period_end", cancelAtPeriodEnd, "cancel_at", cancelAt, "period_end", periodEnd)
+
+	// Update the user's cancel_at_period_end status
+	if cancelAtPeriodEnd {
+		// Subscription is scheduled to cancel at period end
+		err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, true)
+		if err != nil {
+			h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+			return err
+		}
+	} else {
+		// Subscription is active and will not cancel at period end
+		// The cancel_at timestamp indicates when it will cancel, but status stays active until then
+		err := h.store.UpdateUserSubscriptionStatus(customerID, domain.SubscriptionStatusActive.String(), periodEnd, false)
+		if err != nil {
+			h.logger.Error("failed to update user subscription status", "error", err, "customer", customerID)
+			return err
+		}
+	}
+
+	h.logger.Info("subscription updated processed", "customer", customerID, "cancel_at_period_end", cancelAtPeriodEnd)
+	return nil
 }

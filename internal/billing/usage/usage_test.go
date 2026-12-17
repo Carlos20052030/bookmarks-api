@@ -34,11 +34,12 @@ type mockDB struct {
 	userPlan           domain.Plan
 	userStatus         domain.SubscriptionStatus
 	userPeriodEnd      sql.NullTime
+	cancelAtPeriodEnd  bool
 	activeWebhookCount int
 }
 
-func (m *mockDB) GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, int, error) {
-	return m.userPlan, m.userStatus, m.userPeriodEnd, m.activeWebhookCount, nil
+func (m *mockDB) GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, bool, int, error) {
+	return m.userPlan, m.userStatus, m.userPeriodEnd, m.cancelAtPeriodEnd, m.activeWebhookCount, nil
 }
 
 func TestUsageHandler_ReturnsCorrectJSON(t *testing.T) {

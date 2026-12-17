@@ -28,7 +28,7 @@ type QuotaServiceInterface interface {
 
 // DBInterface defines the interface for database operations
 type DBInterface interface {
-	GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, int, error)
+	GetUserBillingInfo(ctx context.Context, userID string) (domain.Plan, domain.SubscriptionStatus, sql.NullTime, bool, int, error)
 }
 
 // UsageResponse represents the JSON response for the usage endpoint
@@ -36,6 +36,7 @@ type UsageResponse struct {
 	Plan                string     `json:"plan"`
 	PeriodEnd           string     `json:"period_end"`
 	SubscriptionEndsAt  string     `json:"subscription_ends_at"`
+	CancelAtPeriodEnd   bool       `json:"cancel_at_period_end"`
 	Requests            UsageLimit `json:"requests"`
 	Webhooks            UsageLimit `json:"webhooks"`
 }
@@ -82,7 +83,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get user billing info from database (webhook count as fallback)
-	plan, _, periodEnd, webhookCount, err := h.db.GetUserBillingInfo(r.Context(), userID.String())
+	plan, _, periodEnd, cancelAtPeriodEnd, webhookCount, err := h.db.GetUserBillingInfo(r.Context(), userID.String())
 	if err != nil {
 		h.logger.Error("failed to get user billing info", "error", err, "user_id", userID)
 		http.Error(w, "Erro interno do servidor", http.StatusInternalServerError)
@@ -115,6 +116,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Plan:               plan.String(),
 		PeriodEnd:          formatPeriodEnd(periodEnd),
 		SubscriptionEndsAt: formatPeriodEnd(periodEnd),
+		CancelAtPeriodEnd:  cancelAtPeriodEnd,
 		Requests: UsageLimit{
 			Used:  usage.RequestCount,
 			Limit: quotas.MaxRequestsPerPeriod,

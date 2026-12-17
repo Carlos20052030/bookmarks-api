@@ -61,7 +61,7 @@ func New(
 	// Quota middleware - enforce request quotas per user plan.
 	// Adapts the store's GetUserBillingInfo to the middleware billingInfoGetter interface.
 	billingInfoGetter := middleware.BillingInfoFunc(func(ctx context.Context, userID string) (domain.Plan, error) {
-		plan, _, _, _, err := store.GetUserBillingInfo(ctx, userID)
+		plan, _, _, _, _, err := store.GetUserBillingInfo(ctx, userID)
 		return plan, err
 	})
 	quotaMiddleware := middleware.EnforceRequestQuota(quotaSvc, billingInfoGetter)
