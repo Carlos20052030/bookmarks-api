@@ -10,8 +10,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// outboxEventPayload is the shared payload structure for outbox events.
-type outboxEventPayload struct {
+// OutboxEventPayload is the shared payload structure for outbox events.
+type OutboxEventPayload struct {
 	ID        string `json:"id"`
 	Type      string `json:"type"`
 	UserID    string `json:"user_id"`
@@ -27,7 +27,7 @@ func (s *Store) insertOutboxEvent(ctx context.Context, tx *sql.Tx, eventType str
 		VALUES ($1, $2, $3, NOW())
 	`
 	eventID := uuid.NewString()
-	evt := outboxEventPayload{
+	evt := OutboxEventPayload{
 		ID:        eventID,
 		Type:      eventType,
 		UserID:    userID.String(),

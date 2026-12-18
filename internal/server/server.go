@@ -20,6 +20,7 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
 	"github.com/Carlos20052030/bookmarks-api/internal/handler"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
+	relay "github.com/Carlos20052030/bookmarks-api/internal/relay"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
 )
 
@@ -57,6 +58,11 @@ func New(
 	mux := http.NewServeMux()
 	requireAuth := middleware.Auth(jwtSecret, logger)
 	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, store, logger)
+
+	// Initialize relay handler for POST /in/{source_id} endpoint.
+	// RegisterRoutes will be called below.
+	relayHandler := relay.NewRelayHandler(store, dispClient)
+	relayHandler.RegisterRoutes(mux)
 
 	// Quota middleware - enforce request quotas per user plan.
 	// Adapts the store's GetUserBillingInfo to the middleware billingInfoGetter interface.

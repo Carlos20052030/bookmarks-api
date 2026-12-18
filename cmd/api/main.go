@@ -111,6 +111,9 @@ func main() {
 	// Initialize quota service for billing
 	quotaSvc := quota.NewInMemoryQuotaService()
 
+	// Initialize relay handler for POST /in/{source_id} endpoint.
+	// RegisterRoutes will be called inside server.New.
+
 	srv := server.New(
 		cfg.Server,
 		authHandler,

@@ -65,8 +65,8 @@ func isHTTPS(r *http.Request) bool {
 	return false
 }
 
-// writeErrorJSON writes a JSON error response.
-func writeErrorJSON(w http.ResponseWriter, status int, code, message string) {
+// WriteErrorJSON writes a JSON error response.
+func WriteErrorJSON(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{
@@ -80,7 +80,7 @@ func BodyLimit(maxBytes int64) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.ContentLength > maxBytes {
-				writeErrorJSON(w, http.StatusRequestEntityTooLarge, "body_too_large", "Corpo da requisição excede o tamanho máximo permitido")
+				WriteErrorJSON(w, http.StatusRequestEntityTooLarge, "body_too_large", "Corpo da requisição excede o tamanho máximo permitido")
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
