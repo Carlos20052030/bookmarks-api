@@ -13,5 +13,5 @@ type APIKey struct {
 	KeyPrefix string     `json:"key_prefix"`
 	KeyHash   string     `json:"-"`
 	CreatedAt time.Time  `json:"created_at"`
-	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	RevokedAt *time.Time `json:"revoked_at"`
 }
