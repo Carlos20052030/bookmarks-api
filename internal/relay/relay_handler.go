@@ -108,7 +108,6 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "db_error", "failed to begin database transaction")
 		return
 	}
-	defer tx.Rollback()
 
 	// Generate a unique event ID.
 	eventID := uuid.NewString()
@@ -124,6 +123,16 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := h.store.InsertOutboxEvent(ctx, tx, outboxPayload.Type, outboxPayload.UserID, outboxPayload.Data); err != nil {
 		slog.Error("relay: failed to insert outbox event", "err", err, "event_id", eventID)
+		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "db_error", "failed to persist event")
+		if rbErr := tx.Rollback(); rbErr != nil {
+			slog.Error("relay: failed to rollback transaction after insert error", "err", rbErr)
+		}
+		return
+	}
+
+	// Commit the transaction now that the outbox event is persisted.
+	if err := tx.Commit(); err != nil {
+		slog.Error("relay: failed to commit transaction", "err", err, "event_id", eventID)
 		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "db_error", "failed to persist event")
 		return
 	}
