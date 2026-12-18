@@ -100,6 +100,13 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		evt.Type = "webhook." + strings.ToLower(sourceID)
 	}
 
+	// Normalize Data: if nil (e.g. JSON had no "data" key), use empty map so it
+	// never marshals as "data": null. The storage layer also has a fallback, but
+	// we normalize here early so the same value flows through to the dispatcher.
+	if evt.Data == nil {
+		evt.Data = make(map[string]any)
+	}
+
 	// Persist the event to outbox_events BEFORE responding.
 	// We use a transaction to ensure atomicity.
 	tx, err := h.store.DB().BeginTx(ctx, nil)
@@ -121,12 +128,16 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Data:      evt.Data,
 	}
 
-	if _, err := h.store.InsertOutboxEvent(ctx, tx, outboxPayload.Type, outboxPayload.UserID, outboxPayload.Data); err != nil {
+	// Use a local variable for data to ensure we always have a non-nil map
+	// for both the outbox insert and the dispatcher payload.
+	data := evt.Data
+
+	if _, err := h.store.InsertOutboxEvent(ctx, tx, outboxPayload.Type, outboxPayload.UserID, data); err != nil {
 		slog.Error("relay: failed to insert outbox event", "err", err, "event_id", eventID)
-		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "db_error", "failed to persist event")
 		if rbErr := tx.Rollback(); rbErr != nil {
 			slog.Error("relay: failed to rollback transaction after insert error", "err", rbErr)
 		}
+		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "db_error", "failed to persist event")
 		return
 	}
 
@@ -144,7 +155,7 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Type:      evt.Type,
 		UserID:    userID.String(),
 		OccurredAt: time.Now().UTC(),
-		Data:      evt.Data,
+		Data:      data,
 	}
 
 	if err := h.dispatcher.Publish(dispatcherEvt); err != nil {
