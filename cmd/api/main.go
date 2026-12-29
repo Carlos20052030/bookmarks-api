@@ -5,8 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"syscall"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/quota"
@@ -15,8 +15,8 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/email"
 	"github.com/Carlos20052030/bookmarks-api/internal/fetcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/handler"
-	"github.com/Carlos20052030/bookmarks-api/internal/relay"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
+	"github.com/Carlos20052030/bookmarks-api/internal/relay"
 	"github.com/Carlos20052030/bookmarks-api/internal/server"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
 )
@@ -74,7 +74,7 @@ func main() {
 		emailClient = email.NewResendClient(cfg.ResendAPIKey, "")
 	}
 
-	authHandler := handler.NewAuthHandler(store, emailClient, cfg.JWT.Secret, slog.Default())
+	authHandler := handler.NewAuthHandler(store, emailClient, cfg.JWT.Secret, cfg.APIKeyPepper, slog.Default())
 	bookmarkHandler := handler.NewBookmarkHandler(store, titleFetcher, slog.Default())
 	tagHandler := handler.NewTagHandler(store, slog.Default())
 
@@ -103,7 +103,7 @@ func main() {
 	}()
 
 	// Initialize API Keys handler
-	apiKeyHandler := handler.NewAPIKeyHandler(store)
+	apiKeyHandler := handler.NewAPIKeyHandler(store, cfg.APIKeyPepper)
 
 	// Initialize Contact handler
 	contactHandler := handler.NewContactHandler(emailClient, slog.Default())
@@ -126,6 +126,7 @@ func main() {
 		dispClient,     // Pass dispatcher client for webhook count
 		db,             // Pass db for webhook handler
 		cfg.JWT.Secret,
+		cfg.APIKeyPepper,
 		loginLimiter,
 		registerLimiter,
 		emailLimiter,

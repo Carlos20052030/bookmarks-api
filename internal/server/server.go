@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/checkout"
+	"github.com/Carlos20052030/bookmarks-api/internal/billing/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/portal"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/quota"
-	"github.com/Carlos20052030/bookmarks-api/internal/billing/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/usage"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/webhook"
-	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
+	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/handler"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	relay "github.com/Carlos20052030/bookmarks-api/internal/relay"
@@ -50,6 +50,7 @@ func New(
 	dispClient *dispatcher.Client, // <-- dispatcher client for webhook count
 	db *sql.DB, // <-- db for webhook handler
 	jwtSecret []byte,
+	apiKeyPepper []byte,
 	loginLimiter *middleware.Limiter,
 	registerLimiter *middleware.Limiter,
 	emailLimiter *middleware.Limiter,
@@ -57,7 +58,7 @@ func New(
 ) *Server {
 	mux := http.NewServeMux()
 	requireAuth := middleware.Auth(jwtSecret, logger)
-	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, store, logger)
+	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, apiKeyPepper, store, logger)
 
 	// Initialize relay handler for POST /in/{source_id} endpoint.
 	// RegisterRoutes will be called below.
@@ -160,7 +161,7 @@ func New(
 		middleware.Logging(logger),
 		middleware.Recovery(logger),
 		middleware.SecurityHeaders,
-		middleware.BodyLimit(1 << 20), // 1 MB body limit
+		middleware.BodyLimit(1<<20), // 1 MB body limit
 	)
 
 	return &Server{

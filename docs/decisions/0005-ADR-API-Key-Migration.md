@@ -1,44 +1,44 @@
 # ADR-0005: Migração do hash de API Keys (SHA-256 + bcrypt → HMAC-SHA256)
 
-## Status: PROPOSED
+## Status: IMPLEMENTED
 
 ## Context
 
-Em V1.1, as chaves API são geradas com 32 bytes aleatórios (`crypto/rand`), prefixadas com `nuntix_live_`, pre-hashadas com SHA-256 (para caber no limite de 72 bytes do bcrypt) e depois bcrypt'd. A autenticação usa lookup de prefixo (primeiros 8 chars hex) + comparação bcrypt. Esse código legado permanece na V1.1.
+Em V1.1, as chaves API são geradas com 32 bytes aleatórios (`crypto/rand`), prefixadas com `nuntix_live_`, pre-hashadas com SHA-256 (para caber no limite de 72 bytes do bcrypt) e depois hasheadas com bcrypt. A autenticação usava lookup por prefixo (primeiros 8 chars hex) + comparação bcrypt em toda requisição máquina-a-máquina.
 
 ## Decisão
 
-**Migração de caminho (zero downtime / backward-compatible na V1.2):**
+**Migração sem downtime (backward-compatible) com lazy migration:**
 
-1. **Adicionar coluna `key_hash_version` (ou `hmac_hash`) na tabela `api_keys`:**
-   - Novo valor: `v1` para chaves antigas (SHA-256+bcrpyt), `v2` para chaves novas (HMAC-SHA256)
-   - Coluna indexada para suportar a busca mista durante transição
+1. **Coluna `key_hash_version` na tabela `api_keys` (migration `013`):**
+   - `VARCHAR(10) NOT NULL DEFAULT 'v1'` — registros existentes ficam marcados como `'v1'`.
+   - Mantida após a transição para suportar futura rotação de pepper (`'v3'`).
+   - Índice parcial `idx_api_keys_v1_prefix_active` em `(key_prefix) WHERE key_hash_version = 'v1' AND revoked_at IS NULL`.
+   - Índice redundante `idx_api_keys_hash` removido (já coberto por `api_keys_key_hash_key`).
+   - `key_prefix` continua populado para exibição no dashboard.
 
-2. **Novas chaves (v1.2 em diante):**
-   - Gravadas diretamente com `HMAC-SHA256(key, server_pepper)` indexado por `UNIQUE INDEX`
-   - Sem prefixolooup nem bcrypt
-   - O `server_pepper` é um segredo adicional carregado via environment variable, separado do `DISPATCHER_URL` ou `JWT_SECRET`
+2. **Novas chaves (`v2`):**
+   - Gravadas com `HMAC-SHA256(raw_key, API_KEY_PEPPER)` (hex, 64 chars), `key_hash_version = 'v2'`.
+   - Lookup exato via `key_hash` + comparação em tempo constante (`hmac.Equal`).
+   - `API_KEY_PEPPER` é obrigatória no startup (fail-fast), com mínimo de 32 bytes e distinta de `JWT_SECRET`.
 
-3. **Chaves antigas (v1.1):**
-   - Continuam válidas durante o período de transição via fallback
-   - Autenticação tenta `HMAC-SHA256` primeiro; se falhar ou versão `v1`, usa o fallback de prefix-lookup de 8 chars + bcrypt
-   - No momento da autenticação bem-sucedida (onde a chave raw está disponível em memória), são automaticamente re-hasheadas e promovidas para `HMAC-SHA256` (lazy migration)
-   - Isso elimina o bcrypt em uma rodada e remove o código legado na V2.0
+3. **Chaves legadas (`v1`):**
+   - Autenticação tenta `v2` (HMAC-SHA256) primeiro; se não encontrar, usa o fallback `v1` por prefixo + bcrypt (`key_hash_version = 'v1' AND revoked_at IS NULL`).
+   - Em caso de sucesso no fallback `v1`, a chave é promovida de forma síncrona e idempotente (`WHERE id = $3 AND key_hash_version = 'v1' AND revoked_at IS NULL`).
+   - Se o `UPDATE` de promoção falhar temporariamente, a requisição é autenticada e o erro é registrado em log para tentativa na próxima chamada.
 
-**Cronograma estimado:**
-- V1.2: adicionar coluna `key_hash_version`, implementar HMAC-SHA256 para novas chaves, lazy migration na autenticação
-- V2.0: remover coluna `key_hash_version`, remover todo o código bcrypt relacionado a API keys, remover prefixolooup, apenas HMAC-SHA256 indexado
+## Rollout
 
-## Consequências
+1. Gerar e gravar `API_KEY_PEPPER` em `/home/carlos/bookmarks-api/.env` na VPS (com backup no KeePassXC).
+2. Incluir `API_KEY_PEPPER` no container `bookmarks-api` do job `e2e-tests` no `reverse-proxy` e no `ci.yml` do `bookmarks-api`.
+3. Publicar a migration `013` e o código com dual-path (`v2` + fallback `v1` com lazy migration).
+4. Após todas as chaves ativas serem migradas (ou revogadas), remover o fallback bcrypt em versão futura mantendo `key_hash_version`.
 
-- V1.1: sem alterações; código legado permanece funcionando
-- V1.2: nova coluna na tabela, código dual (HMAC-SHA256 + fallback bcrypt), migration lazy durante auth
-- V2.0: código simplificado, apenas HMAC-SHA256 indexado, sem bcrypt, sem prefixolooup
+## Riscos e Mitigações
 
-## Risco
-
-- Baixo risco de downtime graças à lazy migration (re-hashing happens em tempo de auth, não em bulk)
-- Precisa garantir que o `server_pepper` esteja disponível em todos os ambientes (dev, staging, prod) durante o período de transição
+- **Perda de `API_KEY_PEPPER`:** invalida todas as chaves `v2`. Mitigação: cópia em gerenciador de senhas (KeePassXC) fora da VPS.
+- **Concorrência na lazy migration:** mitigada pela cláusula `WHERE id = $3 AND key_hash_version = 'v1' AND revoked_at IS NULL`.
+- **Rollback da migration `013`:** após existirem chaves `v2`, o `down.sql` remove a marca de versão e o código `v1` deixa de validar hashes HMAC-SHA256.
 
 ## Related
 

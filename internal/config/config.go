@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -8,16 +9,18 @@ import (
 )
 
 const (
-	defaultServerPort = 8080
-	defaultLogLevel   = "info"
-	minJWTSecretLen   = 32
+	defaultServerPort  = 8080
+	defaultLogLevel    = "info"
+	minJWTSecretLen    = 32
+	minAPIKeyPepperLen = 32
 )
 
 type Config struct {
-	Server   ServerConfig
-	Database DatabaseConfig
-	JWT      JWTConfig
-	LogLevel string
+	Server       ServerConfig
+	Database     DatabaseConfig
+	JWT          JWTConfig
+	APIKeyPepper []byte
+	LogLevel     string
 
 	DispatcherURL string
 	IngestToken   string
@@ -113,6 +116,19 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("JWT_SECRET must be at least %d bytes", minJWTSecretLen)
 	}
 	cfg.JWT.Secret = []byte(secret)
+
+	pepper := os.Getenv("API_KEY_PEPPER")
+	if pepper == "" {
+		return nil, errors.New("API_KEY_PEPPER is required")
+	}
+	if len(pepper) < minAPIKeyPepperLen {
+		return nil, fmt.Errorf("API_KEY_PEPPER must be at least %d bytes", minAPIKeyPepperLen)
+	}
+	pepperBytes := []byte(pepper)
+	if bytes.Equal(pepperBytes, cfg.JWT.Secret) {
+		return nil, errors.New("API_KEY_PEPPER must differ from JWT_SECRET")
+	}
+	cfg.APIKeyPepper = pepperBytes
 
 	return cfg, nil
 }

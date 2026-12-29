@@ -38,19 +38,26 @@ type Store interface {
 	UpdateUserPassword(ctx context.Context, userID uuid.UUID, passwordHash string) error
 
 	// API Key methods
-	CreateAPIKey(ctx context.Context, userID uuid.UUID, name, keyPrefix, keyHash string) (domain.APIKey, error)
+	CreateAPIKey(ctx context.Context, userID uuid.UUID, name, keyPrefix, keyHash, hashVersion string) (domain.APIKey, error)
 }
 
 // AuthHandler holds the dependencies for auth endpoints.
 type AuthHandler struct {
-	store       Store
-	emailClient *email.ResendClient
-	jwtSecret   []byte
-	logger      *slog.Logger
+	store        Store
+	emailClient  *email.ResendClient
+	jwtSecret    []byte
+	apiKeyPepper []byte
+	logger       *slog.Logger
 }
 
-func NewAuthHandler(store Store, emailClient *email.ResendClient, jwtSecret []byte, logger *slog.Logger) *AuthHandler {
-	return &AuthHandler{store: store, emailClient: emailClient, jwtSecret: jwtSecret, logger: logger}
+func NewAuthHandler(store Store, emailClient *email.ResendClient, jwtSecret, apiKeyPepper []byte, logger *slog.Logger) *AuthHandler {
+	return &AuthHandler{
+		store:        store,
+		emailClient:  emailClient,
+		jwtSecret:    jwtSecret,
+		apiKeyPepper: apiKeyPepper,
+		logger:       logger,
+	}
 }
 
 // --- request / response types ---
@@ -135,13 +142,13 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	// Generate a default API key for the new user
 	var rawAPIKey string
-	rawKey, keyPrefix, keyHash, err := GenerateRandomKey()
+	rawKey, keyPrefix, keyHash, err := auth.GenerateAPIKey(h.apiKeyPepper)
 	if err != nil {
 		h.logger.Error("generate default api key", "err", err)
 		// Don't fail registration if API key generation fails; log and continue
 	} else {
 		rawAPIKey = rawKey
-		_, err = h.store.CreateAPIKey(r.Context(), user.ID, "Default Key", keyPrefix, keyHash)
+		_, err = h.store.CreateAPIKey(r.Context(), user.ID, "Default Key", keyPrefix, keyHash, auth.APIKeyHashVersionV2)
 		if err != nil {
 			h.logger.Error("create default api key", "err", err)
 			// Don't fail registration if API key creation fails; log and continue
@@ -191,7 +198,6 @@ func (h *AuthHandler) issueTokens(ctx context.Context, userID uuid.UUID) (access
 // keep login timing constant whether or not the email exists.
 // Never matches any real password.
 var dummyHash = []byte("$2a$12$0000000000000000000000000000000000000000000000000000")
-
 
 type loginRequest struct {
 	Email    string `json:"email"`

@@ -43,6 +43,7 @@ jobs:
           POSTGRES_PASSWORD: change_me
           POSTGRES_DB: bookmarks
           JWT_SECRET: "test_jwt_secret_key_with_at_least_32_characters_long"
+          API_KEY_PEPPER: "test_api_key_pepper_with_at_least_32_characters_long"
         run: go test -race -cover ./...
 
       - name: Run go vet

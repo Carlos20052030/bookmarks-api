@@ -44,22 +44,22 @@ type fakeStore struct {
 	getRefreshTokenByHashToken domain.RefreshToken
 
 	// Password reset fields
-	createPasswordResetErr    error
+	createPasswordResetErr     error
 	getPasswordResetByTokenErr error
 	getPasswordResetByToken    storage.PasswordReset
 	markPasswordResetUsedErr   error
 	updateUserPasswordErr      error
-	lastPasswordResetUserID   uuid.UUID
-	lastPasswordResetToken    string
-	lastUpdateUserPasswordID  uuid.UUID
+	lastPasswordResetUserID    uuid.UUID
+	lastPasswordResetToken     string
+	lastUpdateUserPasswordID   uuid.UUID
 	lastUpdateUserPasswordHash string
 
 	// API Key fields
-	createAPIKeyErr       error
-	lastAPIKeyUserID      uuid.UUID
-	lastAPIKeyName        string
-	lastAPIKeyPrefix      string
-	lastAPIKeyHash        string
+	createAPIKeyErr  error
+	lastAPIKeyUserID uuid.UUID
+	lastAPIKeyName   string
+	lastAPIKeyPrefix string
+	lastAPIKeyHash   string
 }
 
 func (f *fakeStore) GetUserByEmail(_ context.Context, _ string) (domain.User, error) {
@@ -136,7 +136,7 @@ func (f *fakeStore) UpdateUserPassword(_ context.Context, userID uuid.UUID, hash
 	return f.updateUserPasswordErr
 }
 
-func (f *fakeStore) CreateAPIKey(_ context.Context, userID uuid.UUID, name, keyPrefix, keyHash string) (domain.APIKey, error) {
+func (f *fakeStore) CreateAPIKey(_ context.Context, userID uuid.UUID, name, keyPrefix, keyHash, _ string) (domain.APIKey, error) {
 	f.lastAPIKeyUserID = userID
 	f.lastAPIKeyName = name
 	f.lastAPIKeyPrefix = keyPrefix
@@ -155,7 +155,7 @@ func (f *fakeStore) CreateAPIKey(_ context.Context, userID uuid.UUID, name, keyP
 }
 
 func newTestAuthHandler(fs *fakeStore, emailClient *email.ResendClient) *AuthHandler {
-	return NewAuthHandler(fs, emailClient, testSecret, discardLogger())
+	return NewAuthHandler(fs, emailClient, testSecret, []byte("test_api_key_pepper_at_least_32_bytes_long"), discardLogger())
 }
 
 func postJSON(t *testing.T, h http.HandlerFunc, body string) *httptest.ResponseRecorder {
