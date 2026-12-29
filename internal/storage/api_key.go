@@ -125,7 +125,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, userID, id uuid.UUID) error {
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return errors.New("api key not found or already revoked")
+		return ErrNotFound
 	}
 	return nil
 }

@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/auth"
+	"github.com/Carlos20052030/bookmarks-api/internal/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
 	"github.com/google/uuid"
@@ -16,13 +19,20 @@ const (
 	maxAPIKeyNameLen = 100
 )
 
+// APIKeyStore is the subset of storage operations the API key handler needs.
+type APIKeyStore interface {
+	CreateAPIKey(ctx context.Context, userID uuid.UUID, name, keyPrefix, keyHash, hashVersion string) (domain.APIKey, error)
+	ListAPIKeys(ctx context.Context, userID uuid.UUID) ([]domain.APIKey, error)
+	RevokeAPIKey(ctx context.Context, userID, id uuid.UUID) error
+}
+
 type APIKeyHandler struct {
-	Store  *storage.Store
+	Store  APIKeyStore
 	pepper []byte
 }
 
 // NewAPIKeyHandler creates a new APIKeyHandler with the given store and server pepper.
-func NewAPIKeyHandler(store *storage.Store, pepper []byte) *APIKeyHandler {
+func NewAPIKeyHandler(store APIKeyStore, pepper []byte) *APIKeyHandler {
 	return &APIKeyHandler{
 		Store:  store,
 		pepper: pepper,
@@ -112,7 +122,7 @@ func (h *APIKeyHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 
 	err = h.Store.RevokeAPIKey(r.Context(), userID, keyID)
 	if err != nil {
-		if err == storage.ErrNotFound {
+		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "")
 			return
 		}
