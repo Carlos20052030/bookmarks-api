@@ -17,3 +17,4 @@ coverage.out
 .claude/settings.local.json
 .claude/
 *.test
+memory/
