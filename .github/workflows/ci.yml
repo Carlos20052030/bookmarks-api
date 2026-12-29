@@ -28,10 +28,10 @@ jobs:
           --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27'
 
@@ -49,7 +49,7 @@ jobs:
         run: go vet ./...
 
       - name: Run gosec security scan
-        uses: securego/gosec@master
+        uses: securego/gosec@v2.31.0
         with:
           args: '-confidence=high -severity=high ./...'
 
@@ -59,10 +59,10 @@ jobs:
     needs: test
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27'
 

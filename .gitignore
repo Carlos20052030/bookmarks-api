@@ -13,7 +13,7 @@ coverage.out
 # IDE / OS
 .vscode/
 .idea/
-.DS_Store.claude/settings.local.json
+.DS_Store
+.claude/settings.local.json
 .claude/
-*.test
 *.test
