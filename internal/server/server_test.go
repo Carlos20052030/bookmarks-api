@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
@@ -171,6 +172,43 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 		}
 		if rec.Header().Get("Retry-After") == "" {
 			t.Fatal("expected Retry-After header")
+		}
+	})
+
+	t.Run("applies configured trusted proxies from server config", func(t *testing.T) {
+		t.Cleanup(func() { middleware.SetTrustedProxies(nil) })
+
+		noopLimiter := middleware.NewLimiter(10, 1)
+		_ = New(
+			config.ServerConfig{
+				Port:           0,
+				TrustedProxies: []netip.Prefix{netip.MustParsePrefix("172.18.0.1/32")},
+			},
+			&handler.AuthHandler{},
+			&handler.BookmarkHandler{},
+			&handler.TagHandler{},
+			&handler.APIKeyHandler{},
+			&handler.ContactHandler{},
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			[]byte("jwt-secret"),
+			[]byte("pepper"),
+			noopLimiter,
+			noopLimiter,
+			noopLimiter,
+			noopLimiter,
+			noopLimiter,
+			logger,
+		)
+
+		req := httptest.NewRequest(http.MethodPost, "/in/src-proxy", nil)
+		req.RemoteAddr = "172.18.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.77")
+		if got := middleware.IPKey(req); got != "203.0.113.77" {
+			t.Fatalf("IPKey() = %q, want %q", got, "203.0.113.77")
 		}
 	})
 }

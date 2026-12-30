@@ -27,6 +27,7 @@ func main() {
 		slog.Error("load config", "err", err)
 		os.Exit(1)
 	}
+	middleware.SetTrustedProxies(cfg.Server.TrustedProxies)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 )
 
 const (
@@ -28,7 +30,59 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port int
+	Port           int
+	TrustedProxies []netip.Prefix
+}
+
+// DefaultTrustedProxies returns the default loopback proxy prefixes
+// (127.0.0.1/32 and ::1/128) used when TRUSTED_PROXIES is empty.
+func DefaultTrustedProxies() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/32"),
+		netip.MustParsePrefix("::1/128"),
+	}
+}
+
+// ParseTrustedProxies parses a comma-separated list of IP addresses or CIDR
+// prefixes. When raw is empty or whitespace-only, DefaultTrustedProxies is
+// returned. Any empty or malformed entry returns an error.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return DefaultTrustedProxies(), nil
+	}
+
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, errors.New("TRUSTED_PROXIES contains an empty entry")
+		}
+
+		if strings.Contains(entry, "/") {
+			p, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return nil, fmt.Errorf("TRUSTED_PROXIES has invalid CIDR %q: %w", entry, err)
+			}
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			prefixes = append(prefixes, p.Masked())
+			continue
+		}
+
+		addr, err := netip.ParseAddr(entry)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXIES has invalid IP %q: %w", entry, err)
+		}
+		if addr.Zone() != "" {
+			return nil, fmt.Errorf("TRUSTED_PROXIES entry %q must not include a zone", entry)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+
+	return prefixes, nil
 }
 
 type DatabaseConfig struct {
@@ -70,6 +124,12 @@ func Load() (*Config, error) {
 		}
 		cfg.Server.Port = p
 	}
+
+	trustedProxies, err := ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Server.TrustedProxies = trustedProxies
 
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v

@@ -59,6 +59,10 @@ func New(
 	relaySourceLimiter *middleware.Limiter,
 	logger *slog.Logger,
 ) *Server {
+	if len(cfg.TrustedProxies) > 0 {
+		middleware.SetTrustedProxies(cfg.TrustedProxies)
+	}
+
 	mux := http.NewServeMux()
 	requireAuth := middleware.Auth(jwtSecret, logger)
 	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, apiKeyPepper, store, logger)

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -220,6 +221,72 @@ func TestIPKey_LoopbackFallsBackOnInvalidOrEmptyXFF(t *testing.T) {
 				t.Fatalf("IPKey() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIPKey_TrustedProxyPeer(t *testing.T) {
+	prefixes, err := ParseTrustedProxies("172.18.0.1")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	SetTrustedProxies(prefixes)
+	t.Cleanup(func() { SetTrustedProxies(nil) })
+
+	t.Run("trusted peer uses valid X-Forwarded-For and ignores forged X-Real-IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/in/src_123", nil)
+		req.RemoteAddr = "172.18.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "198.51.100.5, 203.0.113.10")
+		req.Header.Set("X-Real-IP", "198.51.100.99")
+
+		if got := IPKey(req); got != "203.0.113.10" {
+			t.Fatalf("IPKey() = %q, want %q", got, "203.0.113.10")
+		}
+	})
+
+	t.Run("trusted peer ignores forged X-Real-IP when X-Forwarded-For is absent", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/in/src_123", nil)
+		req.RemoteAddr = "172.18.0.1:54321"
+		req.Header.Set("X-Real-IP", "198.51.100.99")
+
+		if got := IPKey(req); got != "172.18.0.1" {
+			t.Fatalf("IPKey() = %q, want %q", got, "172.18.0.1")
+		}
+	})
+
+	t.Run("untrusted peer ignores X-Forwarded-For and X-Real-IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/in/src_123", nil)
+		req.RemoteAddr = "172.18.0.2:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
+		req.Header.Set("X-Real-IP", "198.51.100.99")
+
+		if got := IPKey(req); got != "172.18.0.2" {
+			t.Fatalf("IPKey() = %q, want %q", got, "172.18.0.2")
+		}
+	})
+}
+
+func TestIPKey_TrustedProxyCIDR(t *testing.T) {
+	SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("172.18.0.0/24")})
+	t.Cleanup(func() { SetTrustedProxies(nil) })
+
+	reqTrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqTrusted.RemoteAddr = "172.18.0.1:54321"
+	reqTrusted.Header.Set("X-Forwarded-For", "203.0.113.55")
+	if got := IPKey(reqTrusted); got != "203.0.113.55" {
+		t.Fatalf("trusted CIDR peer: IPKey() = %q, want %q", got, "203.0.113.55")
+	}
+
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqUntrusted.RemoteAddr = "172.19.0.1:54321"
+	reqUntrusted.Header.Set("X-Forwarded-For", "203.0.113.55")
+	if got := IPKey(reqUntrusted); got != "172.19.0.1" {
+		t.Fatalf("untrusted CIDR peer: IPKey() = %q, want %q", got, "172.19.0.1")
+	}
+}
+
+func TestParseTrustedProxies_InvalidFails(t *testing.T) {
+	if _, err := ParseTrustedProxies("172.18.0.1,invalid-cidr/99"); err == nil {
+		t.Fatal("expected error for invalid TRUSTED_PROXIES entry")
 	}
 }
 

@@ -7,10 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Carlos20052030/bookmarks-api/internal/config"
 )
 
 // bucket is a token bucket for one key (IP, email, etc).
@@ -103,6 +107,51 @@ func (l *Limiter) cleanup() {
 
 // --- keys ---
 
+var trustedProxies atomic.Pointer[[]netip.Prefix]
+
+func init() {
+	defaults := config.DefaultTrustedProxies()
+	trustedProxies.Store(&defaults)
+}
+
+// ParseTrustedProxies parses a comma-separated list of trusted proxy IPs or
+// CIDRs, defaulting to loopback (127.0.0.1/32, ::1/128) when empty.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	return config.ParseTrustedProxies(raw)
+}
+
+// SetTrustedProxies configures the proxy prefixes trusted to supply
+// X-Forwarded-For headers. Passing an empty slice resets to loopback defaults.
+func SetTrustedProxies(prefixes []netip.Prefix) {
+	if len(prefixes) == 0 {
+		defaults := config.DefaultTrustedProxies()
+		trustedProxies.Store(&defaults)
+		return
+	}
+	normalized := make([]netip.Prefix, len(prefixes))
+	for i, p := range prefixes {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		normalized[i] = p.Masked()
+	}
+	trustedProxies.Store(&normalized)
+}
+
+func isTrustedProxy(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range *trustedProxies.Load() {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // KeyFunc extracts the rate-limit key from a request. Return "" to skip
 // limiting for that request.
 type KeyFunc func(*http.Request) string
@@ -113,10 +162,9 @@ type KeyFunc func(*http.Request) string
 // own range (a /64 contains billions of addresses).
 //
 // X-Forwarded-For is trusted only when the immediate peer (r.RemoteAddr)
-// is a loopback address (127.0.0.1 / ::1), matching the local reverse
-// proxy that overwrites X-Forwarded-For with the real TCP peer IP.
-// Non-loopback peers cannot spoof X-Forwarded-For, and X-Real-IP is
-// always ignored.
+// belongs to the configured trusted proxy prefixes (defaulting to loopback:
+// 127.0.0.1/32 and ::1/128). Untrusted peers cannot spoof X-Forwarded-For,
+// and X-Real-IP is always ignored.
 func IPKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -126,7 +174,7 @@ func IPKey(r *http.Request) string {
 	if remoteIP == nil {
 		return host
 	}
-	if remoteIP.IsLoopback() {
+	if isTrustedProxy(remoteIP) {
 		if forwardedIP := extractForwardedIP(r); forwardedIP != nil {
 			return normalizeIP(forwardedIP)
 		}
