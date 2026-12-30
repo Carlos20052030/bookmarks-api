@@ -693,6 +693,7 @@ func TestRelay_RetryableErrorsRetryAndDLQAtMaxAttempts(t *testing.T) {
 	}
 
 	r := NewRelay(testDB, sender)
+	r.backoff = func(int) time.Duration { return 0 }
 
 	// First 9 attempts: increments attempts and records last_error, stays retryable (failed_at IS NULL).
 	for i := 1; i <= 9; i++ {
@@ -777,6 +778,7 @@ func TestRelay_RetryableRecoversBeforeMaxAttempts(t *testing.T) {
 	}
 
 	r := NewRelay(testDB, sender)
+	r.backoff = func(int) time.Duration { return 0 }
 	r.pollAndPublish(ctx)
 	r.pollAndPublish(ctx)
 	r.pollAndPublish(ctx)
@@ -842,5 +844,354 @@ func TestRelay_CleanupOldEventsDeletesOnlyOldPublishedAndPreservesDLQ(t *testing
 	}
 	if !exists(oldPendingID) {
 		t.Error("expected unpublished pending event to be preserved")
+	}
+}
+
+func TestRelay_TransientFailureSchedulesBackoffAndSkipsImmediateRetry(t *testing.T) {
+	cleanOutboxAndSources(t)
+	ctx := context.Background()
+
+	tx, err := testDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	eventID, err := testStore.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
+		Type:   "transient.backoff",
+		UserID: uuid.NewString(),
+		Data:   json.RawMessage(`{"k":"v"}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertOutboxEvent: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var observedAttempts []int
+	sender := &funcSender{
+		fn: func(_ context.Context, _ dispatcher.Event) error {
+			return &dispatcher.StatusError{StatusCode: http.StatusServiceUnavailable, Body: "unavailable", Permanent: false}
+		},
+	}
+
+	r := NewRelay(testDB, sender)
+	r.backoff = func(attempt int) time.Duration {
+		observedAttempts = append(observedAttempts, attempt)
+		return 30 * time.Second
+	}
+
+	r.pollAndPublish(ctx)
+
+	if sender.Count() != 1 {
+		t.Fatalf("sender count = %d, want 1", sender.Count())
+	}
+	if len(observedAttempts) != 1 || observedAttempts[0] != 1 {
+		t.Fatalf("backoff called with attempts %v, want [1]", observedAttempts)
+	}
+
+	var attempts int
+	var failedAt, publishedAt sql.NullTime
+	var secondsUntilNext float64
+	if err := testDB.QueryRowContext(ctx, `
+		SELECT attempts, failed_at, published_at, EXTRACT(EPOCH FROM (next_attempt_at - NOW()))
+		FROM outbox_events
+		WHERE id = $1
+	`, eventID).Scan(&attempts, &failedAt, &publishedAt, &secondsUntilNext); err != nil {
+		t.Fatalf("query event state: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1", attempts)
+	}
+	if failedAt.Valid {
+		t.Errorf("expected failed_at NULL, got %v", failedAt.Time)
+	}
+	if publishedAt.Valid {
+		t.Errorf("expected published_at NULL, got %v", publishedAt.Time)
+	}
+	if secondsUntilNext < 25 || secondsUntilNext > 35 {
+		t.Errorf("next_attempt_at offset from NOW() = %.2fs, want ~30s", secondsUntilNext)
+	}
+
+	// Immediate poll must not retry or increment attempts.
+	r.pollAndPublish(ctx)
+
+	// Waking the background loop via Notify() must also skip the event in backoff.
+	r.pollInterval = time.Hour
+	loopCtx, cancel := context.WithCancel(ctx)
+	r.Start(loopCtx)
+	r.Notify()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	r.Stop()
+
+	if sender.Count() != 1 {
+		t.Errorf("sender count after immediate poll and wake = %d, want 1", sender.Count())
+	}
+	if err := testDB.QueryRowContext(ctx, `SELECT attempts FROM outbox_events WHERE id = $1`, eventID).Scan(&attempts); err != nil {
+		t.Fatalf("re-query attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts after immediate poll and wake = %d, want 1", attempts)
+	}
+}
+
+func TestRelay_NoHeadOfLineBlockingWhenOldEventsInBackoff(t *testing.T) {
+	cleanOutboxAndSources(t)
+	ctx := context.Background()
+
+	// Seed outboxBatchSize (25) older events scheduled for future backoff.
+	for i := 0; i < outboxBatchSize; i++ {
+		id := uuid.NewString()
+		payload, _ := json.Marshal(dispatcher.Event{
+			ID:         id,
+			Type:       "old.backoff",
+			UserID:     uuid.NewString(),
+			OccurredAt: time.Now().UTC().Add(-time.Minute),
+			Data:       json.RawMessage(`{}`),
+		})
+		_, err := testDB.ExecContext(ctx, `
+			INSERT INTO outbox_events (id, event_type, payload, created_at, attempts, next_attempt_at)
+			VALUES ($1, 'old.backoff', $2, NOW() - INTERVAL '1 minute' + ($3 * INTERVAL '1 millisecond'), 1, NOW() + INTERVAL '5 minutes')
+		`, id, string(payload), i)
+		if err != nil {
+			t.Fatalf("seed backoff event %d: %v", i, err)
+		}
+	}
+
+	// Insert 1 fresh eligible event.
+	tx, err := testDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	newEventID, err := testStore.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
+		Type:   "fresh.event",
+		UserID: uuid.NewString(),
+		Data:   json.RawMessage(`{"fresh":true}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertOutboxEvent: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	sender := &funcSender{}
+	r := NewRelay(testDB, sender)
+	r.pollAndPublish(ctx)
+
+	if sender.Count() != 1 {
+		t.Fatalf("sender count = %d, want 1 (only the fresh eligible event)", sender.Count())
+	}
+	sender.mu.Lock()
+	deliveredID := sender.events[0].ID
+	sender.mu.Unlock()
+	if deliveredID != newEventID {
+		t.Errorf("delivered event ID = %q, want %q", deliveredID, newEventID)
+	}
+
+	var publishedAt sql.NullTime
+	if err := testDB.QueryRowContext(ctx, `SELECT published_at FROM outbox_events WHERE id = $1`, newEventID).Scan(&publishedAt); err != nil {
+		t.Fatalf("query fresh event: %v", err)
+	}
+	if !publishedAt.Valid {
+		t.Error("expected fresh event to be marked published")
+	}
+}
+
+func TestRelay_RecoversAfterBackoffExpires(t *testing.T) {
+	cleanOutboxAndSources(t)
+	ctx := context.Background()
+
+	tx, err := testDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	eventID, err := testStore.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
+		Type:   "recover.after.backoff",
+		UserID: uuid.NewString(),
+		Data:   json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertOutboxEvent: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var calls int
+	sender := &funcSender{
+		fn: func(_ context.Context, _ dispatcher.Event) error {
+			calls++
+			if calls == 1 {
+				return &dispatcher.StatusError{StatusCode: http.StatusBadGateway, Body: "bad gateway", Permanent: false}
+			}
+			return nil
+		},
+	}
+
+	r := NewRelay(testDB, sender)
+	r.backoff = func(int) time.Duration { return 30 * time.Second }
+
+	// First attempt fails and enters backoff.
+	r.pollAndPublish(ctx)
+	if sender.Count() != 1 {
+		t.Fatalf("sender count after 1st poll = %d, want 1", sender.Count())
+	}
+
+	// Simulate backoff expiration without sleeping.
+	if _, err := testDB.ExecContext(ctx, `
+		UPDATE outbox_events
+		SET next_attempt_at = NOW() - INTERVAL '1 second'
+		WHERE id = $1
+	`, eventID); err != nil {
+		t.Fatalf("expire next_attempt_at: %v", err)
+	}
+
+	// Next poll retries and publishes successfully.
+	r.pollAndPublish(ctx)
+
+	if sender.Count() != 2 {
+		t.Fatalf("sender count after recovery = %d, want 2", sender.Count())
+	}
+	var attempts int
+	var failedAt, publishedAt sql.NullTime
+	if err := testDB.QueryRowContext(ctx, `
+		SELECT attempts, failed_at, published_at
+		FROM outbox_events
+		WHERE id = $1
+	`, eventID).Scan(&attempts, &failedAt, &publishedAt); err != nil {
+		t.Fatalf("query event: %v", err)
+	}
+	if !publishedAt.Valid {
+		t.Error("expected published_at to be set after backoff expiry and recovery")
+	}
+	if failedAt.Valid {
+		t.Errorf("expected failed_at NULL, got %v", failedAt.Time)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1", attempts)
+	}
+}
+
+func TestRelay_DLQOnMaxAttemptsDoesNotScheduleFutureBackoff(t *testing.T) {
+	cleanOutboxAndSources(t)
+	ctx := context.Background()
+
+	tx, err := testDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	eventID, err := testStore.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
+		Type:   "dlq.final.attempt",
+		UserID: uuid.NewString(),
+		Data:   json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertOutboxEvent: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	// Place event at maxAttempts - 1 and ready to run now.
+	if _, err := testDB.ExecContext(ctx, `
+		UPDATE outbox_events
+		SET attempts = $2, next_attempt_at = NOW() - INTERVAL '1 second'
+		WHERE id = $1
+	`, eventID, defaultMaxAttempts-1); err != nil {
+		t.Fatalf("seed attempts: %v", err)
+	}
+
+	sender := &funcSender{
+		fn: func(_ context.Context, _ dispatcher.Event) error {
+			return &dispatcher.StatusError{StatusCode: http.StatusServiceUnavailable, Body: "still down", Permanent: false}
+		},
+	}
+
+	r := NewRelay(testDB, sender)
+	r.backoff = func(int) time.Duration { return 60 * time.Second }
+
+	r.pollAndPublish(ctx)
+
+	var attempts int
+	var failedAt, publishedAt sql.NullTime
+	var nextAtNotInFuture bool
+	if err := testDB.QueryRowContext(ctx, `
+		SELECT attempts, failed_at, published_at, next_attempt_at <= NOW()
+		FROM outbox_events
+		WHERE id = $1
+	`, eventID).Scan(&attempts, &failedAt, &publishedAt, &nextAtNotInFuture); err != nil {
+		t.Fatalf("query event: %v", err)
+	}
+	if attempts != defaultMaxAttempts {
+		t.Errorf("attempts = %d, want %d", attempts, defaultMaxAttempts)
+	}
+	if !failedAt.Valid {
+		t.Error("expected failed_at to be set on final attempt")
+	}
+	if publishedAt.Valid {
+		t.Error("expected published_at to remain NULL")
+	}
+	if !nextAtNotInFuture {
+		t.Error("expected next_attempt_at <= NOW() when moved to DLQ (must not be scheduled in the future)")
+	}
+}
+
+func TestRelay_PermanentErrorMovesToDLQImmediatelyWithoutFutureBackoff(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(fmt.Sprintf("HTTP_%d", status), func(t *testing.T) {
+			cleanOutboxAndSources(t)
+			ctx := context.Background()
+
+			tx, err := testDB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("begin tx: %v", err)
+			}
+			eventID, err := testStore.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
+				Type:   "perm.err",
+				UserID: uuid.NewString(),
+				Data:   json.RawMessage(`{}`),
+			})
+			if err != nil {
+				t.Fatalf("InsertOutboxEvent: %v", err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+
+			sender := &funcSender{
+				fn: func(_ context.Context, _ dispatcher.Event) error {
+					return &dispatcher.StatusError{StatusCode: status, Body: "invalid payload", Permanent: true}
+				},
+			}
+
+			r := NewRelay(testDB, sender)
+			r.backoff = func(int) time.Duration { return 60 * time.Second }
+
+			r.pollAndPublish(ctx)
+
+			var attempts int
+			var failedAt, publishedAt sql.NullTime
+			var nextAtNotInFuture bool
+			if err := testDB.QueryRowContext(ctx, `
+				SELECT attempts, failed_at, published_at, next_attempt_at <= NOW()
+				FROM outbox_events
+				WHERE id = $1
+			`, eventID).Scan(&attempts, &failedAt, &publishedAt, &nextAtNotInFuture); err != nil {
+				t.Fatalf("query event: %v", err)
+			}
+			if attempts != 1 {
+				t.Errorf("attempts = %d, want 1", attempts)
+			}
+			if !failedAt.Valid {
+				t.Error("expected failed_at to be set immediately on permanent error")
+			}
+			if publishedAt.Valid {
+				t.Error("expected published_at to remain NULL")
+			}
+			if !nextAtNotInFuture {
+				t.Error("expected next_attempt_at <= NOW() on permanent error")
+			}
+		})
 	}
 }

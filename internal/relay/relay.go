@@ -42,6 +42,7 @@ type Relay struct {
 	pollInterval time.Duration
 	sendTimeout  time.Duration
 	maxAttempts  int
+	backoff      func(attempt int) time.Duration
 }
 
 // Compile-time check that Relay implements Notifier.
@@ -57,6 +58,7 @@ func NewRelay(db *sql.DB, sender EventSender) *Relay {
 		pollInterval: defaultPollInterval,
 		sendTimeout:  defaultSendTimeout,
 		maxAttempts:  defaultMaxAttempts,
+		backoff:      defaultBackoff,
 	}
 }
 
@@ -109,16 +111,19 @@ type outboxRow struct {
 	eventType string
 	payload   string
 	createdAt time.Time
+	Attempts  int
 }
 
 // pollAndPublish fetches pending outbox rows, closes the cursor before doing
 // network/DB updates, and delivers each event synchronously.
 func (r *Relay) pollAndPublish(ctx context.Context) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, event_type, payload, created_at
+		SELECT id, event_type, payload, created_at, attempts
 		FROM outbox_events
-		WHERE published_at IS NULL AND failed_at IS NULL
-		ORDER BY created_at ASC
+		WHERE published_at IS NULL
+		  AND failed_at IS NULL
+		  AND next_attempt_at <= NOW()
+		ORDER BY next_attempt_at ASC, created_at ASC
 		LIMIT $1
 	`, outboxBatchSize)
 	if err != nil {
@@ -129,7 +134,7 @@ func (r *Relay) pollAndPublish(ctx context.Context) {
 	pending := make([]outboxRow, 0, outboxBatchSize)
 	for rows.Next() {
 		var row outboxRow
-		if err := rows.Scan(&row.id, &row.eventType, &row.payload, &row.createdAt); err != nil {
+		if err := rows.Scan(&row.id, &row.eventType, &row.payload, &row.createdAt, &row.Attempts); err != nil {
 			slog.Error("relay: failed to scan outbox event", "err", err)
 			continue
 		}
@@ -185,8 +190,13 @@ func (r *Relay) pollAndPublish(ctx context.Context) {
 			continue
 		}
 
-		slog.Warn("relay: retryable dispatcher error", "err", sendErr, "event_id", row.id)
-		r.recordRetryableFailure(ctx, row.id, sendErr.Error())
+		nextAttempt := row.Attempts + 1
+		var delay time.Duration
+		if nextAttempt < r.maxAttempts && r.backoff != nil {
+			delay = r.backoff(nextAttempt)
+		}
+		slog.Warn("relay: retryable dispatcher error", "err", sendErr, "event_id", row.id, "attempt", nextAttempt, "retry_in", delay)
+		r.recordRetryableFailure(ctx, row.id, sendErr.Error(), delay)
 	}
 }
 
@@ -202,14 +212,22 @@ func (r *Relay) markPermanentFailure(ctx context.Context, id, errMsg string) {
 	}
 }
 
-func (r *Relay) recordRetryableFailure(ctx context.Context, id, errMsg string) {
+func (r *Relay) recordRetryableFailure(ctx context.Context, id, lastError string, delay time.Duration) {
+	delayMs := delay.Milliseconds()
+	if delayMs < 0 {
+		delayMs = 0
+	}
 	if _, err := r.db.ExecContext(ctx, `
 		UPDATE outbox_events
 		SET attempts = attempts + 1,
 		    last_error = $2,
-		    failed_at = CASE WHEN attempts + 1 >= $3 THEN NOW() ELSE failed_at END
+		    failed_at = CASE WHEN attempts + 1 >= $3 THEN NOW() ELSE failed_at END,
+		    next_attempt_at = CASE
+		        WHEN attempts + 1 >= $3 THEN NOW()
+		        ELSE NOW() + ($4 * INTERVAL '1 millisecond')
+		    END
 		WHERE id = $1
-	`, id, errMsg, r.maxAttempts); err != nil {
+	`, id, lastError, r.maxAttempts, delayMs); err != nil {
 		slog.Error("relay: failed to record retryable outbox failure", "err", err, "event_id", id)
 	}
 }

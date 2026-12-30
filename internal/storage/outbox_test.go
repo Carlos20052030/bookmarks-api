@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,5 +151,39 @@ func TestOutboxEventsMigration014IndexExists(t *testing.T) {
 	`).Scan(&indexName)
 	if err != nil {
 		t.Fatalf("expected index idx_outbox_events_pending to exist: %v", err)
+	}
+}
+
+func TestOutboxEventsMigration016NextAttemptAtAndIndex(t *testing.T) {
+	ctx := context.Background()
+
+	var isNullable string
+	err := testDB.QueryRowContext(ctx, `
+		SELECT is_nullable
+		FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND table_name = 'outbox_events'
+		  AND column_name = 'next_attempt_at'
+	`).Scan(&isNullable)
+	if err != nil {
+		t.Fatalf("expected column outbox_events.next_attempt_at to exist: %v", err)
+	}
+	if isNullable != "NO" {
+		t.Errorf("outbox_events.next_attempt_at is_nullable = %q, want %q", isNullable, "NO")
+	}
+
+	var indexDef string
+	err = testDB.QueryRowContext(ctx, `
+		SELECT indexdef
+		FROM pg_indexes
+		WHERE schemaname = current_schema()
+		  AND tablename = 'outbox_events'
+		  AND indexname = 'idx_outbox_events_pending'
+	`).Scan(&indexDef)
+	if err != nil {
+		t.Fatalf("expected index idx_outbox_events_pending to exist: %v", err)
+	}
+	if !strings.Contains(indexDef, "next_attempt_at") || !strings.Contains(indexDef, "created_at") {
+		t.Errorf("idx_outbox_events_pending definition = %q, want it to contain both next_attempt_at and created_at", indexDef)
 	}
 }
