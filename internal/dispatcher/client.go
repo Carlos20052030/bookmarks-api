@@ -4,19 +4,47 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
+// ErrPermanent indicates that the webhook-dispatcher rejected an event with a
+// non-retryable client error (e.g., 400 Bad Request or 422 Unprocessable Entity).
+var ErrPermanent = errors.New("dispatcher permanent error")
+
+// StatusError represents an unexpected HTTP status returned by the dispatcher.
+type StatusError struct {
+	StatusCode int
+	Body       string
+	Permanent  bool
+}
+
+func (e *StatusError) Error() string {
+	if e.Body != "" {
+		return fmt.Sprintf("dispatcher returned status %d: %s", e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("dispatcher returned status %d", e.StatusCode)
+}
+
+func (e *StatusError) Unwrap() error {
+	if e.Permanent {
+		return ErrPermanent
+	}
+	return nil
+}
+
 // Event is the payload sent to the webhook-dispatcher.
 type Event struct {
-	ID         string         `json:"id"`
-	Type       string         `json:"type"`
-	UserID     string         `json:"user_id"`
-	OccurredAt time.Time      `json:"occurred_at"`
-	Data       map[string]any `json:"data"`
+	ID         string          `json:"id"`
+	Type       string          `json:"type"`
+	UserID     string          `json:"user_id"`
+	OccurredAt time.Time       `json:"occurred_at"`
+	Data       json.RawMessage `json:"data"`
 }
 
 // Publisher is the interface for publishing events.
@@ -25,12 +53,13 @@ type Publisher interface {
 	Publish(Event) error
 }
 
-// Client sends events asynchronously so the main API request is never blocked.
+// Client communicates with the webhook-dispatcher service.
 type Client struct {
-	url    string
-	token  string
-	events chan Event
-	http   *http.Client
+	url      string
+	token    string
+	events   chan Event
+	http     *http.Client
+	sendHTTP *http.Client
 }
 
 // Compile-time check that Client implements Publisher.
@@ -43,8 +72,9 @@ func NewClient(url, token string) *Client {
 		token:  token,
 		events: make(chan Event, 256), // Bounded channel as per scope.
 		http: &http.Client{
-			Timeout: 2 * time.Second, // Short timeout. Fire-and-forget.
+			Timeout: 2 * time.Second, // Short timeout for CountUserWebhooks and fire-and-forget.
 		},
+		sendHTTP: &http.Client{}, // Deadline is controlled by caller context in SendEvent.
 	}
 
 	// Start 2 workers.
@@ -53,6 +83,59 @@ func NewClient(url, token string) *Client {
 	}
 
 	return c
+}
+
+// normalizeData ensures absent, empty, or null JSON data becomes an empty object {}.
+func normalizeData(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
+// SendEvent synchronously delivers an event to POST /events on the dispatcher.
+// HTTP 200 (duplicate) and 202 (accepted) succeed. HTTP 400 and 422 return an
+// error matching ErrPermanent; all other non-2xx statuses, timeouts, and network
+// errors return a retryable error.
+func (c *Client) SendEvent(ctx context.Context, evt Event) error {
+	evt.Data = normalizeData(evt.Data)
+
+	body, err := json.Marshal(evt)
+	if err != nil {
+		return fmt.Errorf("%w: marshal event: %w", ErrPermanent, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/events", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create dispatcher request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Ingest-Token", c.token)
+
+	resp, err := c.sendHTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("dispatcher request failed: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		return nil
+	}
+
+	snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	snippet := strings.TrimSpace(string(snippetBytes))
+
+	permanent := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+	return &StatusError{
+		StatusCode: resp.StatusCode,
+		Body:       snippet,
+		Permanent:  permanent,
+	}
 }
 
 // Publish attempts to enqueue an event. If the channel is full, it drops
@@ -74,6 +157,7 @@ func (c *Client) worker() {
 }
 
 func (c *Client) send(evt Event) {
+	evt.Data = normalizeData(evt.Data)
 	body, err := json.Marshal(evt)
 	if err != nil {
 		slog.Error("failed to marshal event", "err", err, "event_id", evt.ID)

@@ -79,9 +79,9 @@ func main() {
 	tagHandler := handler.NewTagHandler(store, slog.Default())
 
 	// Initialize the relay for outbox event publication.
-	relay := relay.NewRelay(db, relay.NewRedisPublisher(dispClient))
-	relay.Start(ctx)
-	defer relay.Stop()
+	outboxRelay := relay.NewRelay(db, dispClient)
+	outboxRelay.Start(ctx)
+	defer outboxRelay.Stop()
 
 	// Periodically cleanup old published events (once per minute).
 	cleanupTicker := time.NewTicker(60 * time.Second)
@@ -95,7 +95,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-cleanupTicker.C:
-				if err := relay.CleanupOldEvents(ctx); err != nil {
+				if err := outboxRelay.CleanupOldEvents(ctx); err != nil {
 					slog.Error("relay: cleanup old events failed", "err", err)
 				}
 			}
@@ -124,6 +124,7 @@ func main() {
 		store,          // Pass store for API Key auth
 		quotaSvc,       // Pass quota service for billing
 		dispClient,     // Pass dispatcher client for webhook count
+		outboxRelay,    // Pass outbox relay notifier for POST /in/{source_id}
 		db,             // Pass db for webhook handler
 		cfg.JWT.Secret,
 		cfg.APIKeyPepper,

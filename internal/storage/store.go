@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"encoding/json"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -62,32 +60,4 @@ func (s *Store) ResolveUserIDBySourceID(ctx context.Context, sourceID string) (u
 	}
 
 	return userID, nil
-}
-
-// InsertOutboxEvent inserts a new event into the outbox_events table within a transaction.
-// The eventType is the type of event (e.g., "webhook.received"), userID is the
-// user identifier, and data contains the payload data map.
-// It returns the generated event ID, or an error if the insertion fails.
-func (s *Store) InsertOutboxEvent(ctx context.Context, tx *sql.Tx, eventType string, userID string, data map[string]any) (string, error) {
-	const q = `
-		INSERT INTO outbox_events (id, event_type, payload, created_at)
-		VALUES ($1, $2, $3, NOW())
-	`
-	eventID := uuid.NewString()
-	evt := OutboxEventPayload{
-		ID:        eventID,
-		Type:      eventType,
-		UserID:    userID,
-		OccurredAt: time.Now().UTC().Format(time.RFC3339),
-		Data:      data,
-	}
-	payloadBytes, err := json.Marshal(evt)
-	if err != nil {
-		return "", fmt.Errorf("marshal outbox event payload: %w", err)
-	}
-	_, err = tx.ExecContext(ctx, q, eventID, eventType, string(payloadBytes))
-	if err != nil {
-		return "", fmt.Errorf("insert outbox event: %w", err)
-	}
-	return eventID, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -12,76 +13,67 @@ import (
 	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 )
 
-// EventPayload is the payload stored in the outbox_events table.
-type EventPayload struct {
-	ID        string            `json:"id"`
-	Type      string            `json:"type"`
-	UserID    string            `json:"user_id"`
-	OccurredAt string           `json:"occurred_at"`
-	Data      map[string]any    `json:"data"`
+const (
+	defaultPollInterval = 2 * time.Second
+	defaultSendTimeout  = 5 * time.Second
+	defaultMaxAttempts  = 10
+	outboxBatchSize     = 25
+)
+
+// EventSender synchronously delivers an event to the webhook dispatcher.
+type EventSender interface {
+	SendEvent(ctx context.Context, evt dispatcher.Event) error
 }
 
-// Publisher defines the interface for publishing events to a transport.
-type Publisher interface {
-	Publish(evt dispatcher.Event) error
-	Close()
+// Notifier wakes the outbox relay loop without blocking the caller.
+type Notifier interface {
+	Notify()
 }
 
-// RedisPublisher implements Publisher using the existing dispatcher client.
-// In a full implementation, this would use Redis Streams via a Redis client.
-type RedisPublisher struct {
-	client  *dispatcher.Client
-	stopped chan struct{}
-}
-
-// NewRedisPublisher creates a new Redis publisher.
-func NewRedisPublisher(disp *dispatcher.Client) *RedisPublisher {
-	return &RedisPublisher{
-		client:  disp,
-		stopped: make(chan struct{}),
-	}
-}
-
-// Publish publishes an event. Returns an error if the dispatcher could not
-// enqueue the event (e.g. queue full).
-func (p *RedisPublisher) Publish(evt dispatcher.Event) error {
-	if err := p.client.Publish(evt); err != nil {
-		return fmt.Errorf("dispatcher queue full, event dropped: %s", evt.ID)
-	}
-	return nil
-}
-
-// Close stops the publisher.
-func (p *RedisPublisher) Close() {
-	close(p.stopped)
-}
-
-// Relay polls the outbox_events table and publishes unpublished events.
-// It runs in a goroutine and must be stopped via the Stop function.
+// Relay polls the outbox_events table and publishes pending events synchronously
+// to the webhook dispatcher with retry and dead-letter handling.
 type Relay struct {
-	db        *sql.DB
-	publisher Publisher
-	stopped   chan struct{}
-	waitGroup sync.WaitGroup
-	stopOnce  sync.Once
+	db           *sql.DB
+	sender       EventSender
+	wake         chan struct{}
+	stopped      chan struct{}
+	waitGroup    sync.WaitGroup
+	stopOnce     sync.Once
+	pollInterval time.Duration
+	sendTimeout  time.Duration
+	maxAttempts  int
 }
 
-// NewRelay creates a new Relay that polls the outbox table and publishes
-// events using the given publisher.
-func NewRelay(db *sql.DB, publisher Publisher) *Relay {
+// Compile-time check that Relay implements Notifier.
+var _ Notifier = (*Relay)(nil)
+
+// NewRelay creates a new Relay that drains outbox_events using sender.
+func NewRelay(db *sql.DB, sender EventSender) *Relay {
 	return &Relay{
-		db:        db,
-		publisher: publisher,
-		stopped:   make(chan struct{}),
+		db:           db,
+		sender:       sender,
+		wake:         make(chan struct{}, 1),
+		stopped:      make(chan struct{}),
+		pollInterval: defaultPollInterval,
+		sendTimeout:  defaultSendTimeout,
+		maxAttempts:  defaultMaxAttempts,
 	}
 }
 
-// Start begins the relay loop. It must be called in a goroutine.
+// Notify signals the relay to poll immediately without blocking the caller.
+func (r *Relay) Notify() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Start launches the background relay loop. Call Stop to wait for graceful exit.
 func (r *Relay) Start(ctx context.Context) {
 	r.waitGroup.Add(1)
 	go func() {
 		defer r.waitGroup.Done()
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(r.pollInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -89,6 +81,8 @@ func (r *Relay) Start(ctx context.Context) {
 				return
 			case <-ctx.Done():
 				return
+			case <-r.wake:
+				r.pollAndPublish(ctx)
 			case <-ticker.C:
 				r.pollAndPublish(ctx)
 			}
@@ -97,7 +91,7 @@ func (r *Relay) Start(ctx context.Context) {
 }
 
 // Stop signals the relay to stop and waits for it to finish.
-// It is safe to call Stop() multiple times; the channel is closed only once.
+// It is safe to call Stop() multiple times.
 func (r *Relay) Stop() {
 	r.stopOnce.Do(func() {
 		close(r.stopped)
@@ -110,72 +104,124 @@ func (r *Relay) CleanupOldEvents(ctx context.Context) error {
 	return CleanupOldEvents(r.db, ctx)
 }
 
-// pollAndPublish polls for unpublished events and publishes them.
+type outboxRow struct {
+	id        string
+	eventType string
+	payload   string
+	createdAt time.Time
+}
+
+// pollAndPublish fetches pending outbox rows, closes the cursor before doing
+// network/DB updates, and delivers each event synchronously.
 func (r *Relay) pollAndPublish(ctx context.Context) {
-	// Query for events not yet published, ordered by creation time with a limit.
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, event_type, payload, created_at
 		FROM outbox_events
-		WHERE published_at IS NULL
-		ORDER BY created_at ASC LIMIT 25
-	`)
+		WHERE published_at IS NULL AND failed_at IS NULL
+		ORDER BY created_at ASC
+		LIMIT $1
+	`, outboxBatchSize)
 	if err != nil {
 		slog.Error("relay: failed to query outbox events", "err", err)
 		return
 	}
-	defer rows.Close()
 
+	pending := make([]outboxRow, 0, outboxBatchSize)
 	for rows.Next() {
-		var id, eventType, payload string
-		var createdAt time.Time
-		if err := rows.Scan(&id, &eventType, &payload, &createdAt); err != nil {
-			slog.Error("relay: failed to scan outbox event", "err", err, "event_id", id)
+		var row outboxRow
+		if err := rows.Scan(&row.id, &row.eventType, &row.payload, &row.createdAt); err != nil {
+			slog.Error("relay: failed to scan outbox event", "err", err)
 			continue
 		}
+		pending = append(pending, row)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("relay: error iterating outbox rows", "err", err)
+	}
+	if err := rows.Close(); err != nil {
+		slog.Error("relay: failed to close outbox rows", "err", err)
+	}
 
-		// Parse the payload into a dispatcher.Event.
+	for _, row := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+
 		var evt dispatcher.Event
-		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
-			slog.Error("relay: failed to unmarshal event payload", "err", err, "event_id", id)
-			// Do NOT mark as published on parse failure — the event will be retried.
+		if err := json.Unmarshal([]byte(row.payload), &evt); err != nil {
+			slog.Error("relay: failed to unmarshal outbox payload, moving to DLQ", "err", err, "event_id", row.id)
+			r.markPermanentFailure(ctx, row.id, fmt.Sprintf("unmarshal payload: %v", err))
 			continue
 		}
 
-		// Apply fallbacks if fields are empty/zero.
 		if evt.ID == "" {
-			evt.ID = id
+			evt.ID = row.id
 		}
 		if evt.Type == "" {
-			evt.Type = eventType
+			evt.Type = row.eventType
 		}
 		if evt.OccurredAt.IsZero() {
-			evt.OccurredAt = createdAt
+			evt.OccurredAt = row.createdAt
 		}
 
-		// Publish the event.
-		publishErr := r.publisher.Publish(evt)
-		if publishErr != nil {
-			slog.Error("relay: failed to publish event", "err", publishErr, "event_id", id)
-			// Do NOT mark as published on send failure — the event will be retried.
+		sendCtx, cancel := context.WithTimeout(ctx, r.sendTimeout)
+		sendErr := r.sender.SendEvent(sendCtx, evt)
+		cancel()
+
+		if sendErr == nil {
+			if _, err := r.db.ExecContext(ctx, `
+				UPDATE outbox_events
+				SET published_at = NOW()
+				WHERE id = $1
+			`, row.id); err != nil {
+				slog.Error("relay: failed to mark event as published", "err", err, "event_id", row.id)
+			}
 			continue
 		}
 
-		// Mark the event as published only after successful publication.
-		_, err = r.db.ExecContext(ctx, `
-			UPDATE outbox_events SET published_at = NOW() WHERE id = $1
-		`, id)
-		if err != nil {
-			slog.Error("relay: failed to mark event as published", "err", err, "event_id", id)
+		if errors.Is(sendErr, dispatcher.ErrPermanent) {
+			slog.Warn("relay: permanent dispatcher error, moving event to DLQ", "err", sendErr, "event_id", row.id)
+			r.markPermanentFailure(ctx, row.id, sendErr.Error())
+			continue
 		}
+
+		slog.Warn("relay: retryable dispatcher error", "err", sendErr, "event_id", row.id)
+		r.recordRetryableFailure(ctx, row.id, sendErr.Error())
 	}
 }
 
-// CleanupOldEvents removes events that have been published for more than 24 hours.
-// This should be called periodically as part of the relay maintenance.
+func (r *Relay) markPermanentFailure(ctx context.Context, id, errMsg string) {
+	if _, err := r.db.ExecContext(ctx, `
+		UPDATE outbox_events
+		SET attempts = attempts + 1,
+		    last_error = $2,
+		    failed_at = NOW()
+		WHERE id = $1
+	`, id, errMsg); err != nil {
+		slog.Error("relay: failed to mark permanent outbox failure", "err", err, "event_id", id)
+	}
+}
+
+func (r *Relay) recordRetryableFailure(ctx context.Context, id, errMsg string) {
+	if _, err := r.db.ExecContext(ctx, `
+		UPDATE outbox_events
+		SET attempts = attempts + 1,
+		    last_error = $2,
+		    failed_at = CASE WHEN attempts + 1 >= $3 THEN NOW() ELSE failed_at END
+		WHERE id = $1
+	`, id, errMsg, r.maxAttempts); err != nil {
+		slog.Error("relay: failed to record retryable outbox failure", "err", err, "event_id", id)
+	}
+}
+
+// CleanupOldEvents removes events that were published more than 24 hours ago.
+// Dead-letter rows (failed_at IS NOT NULL) and pending rows are preserved.
 func CleanupOldEvents(db *sql.DB, ctx context.Context) error {
 	_, err := db.ExecContext(ctx, `
 		DELETE FROM outbox_events
-		WHERE published_at IS NOT NULL AND created_at < NOW() - INTERVAL '24 hours'
+		WHERE published_at IS NOT NULL
+		  AND failed_at IS NULL
+		  AND published_at < NOW() - INTERVAL '24 hours'
 	`)
 	if err != nil {
 		return fmt.Errorf("cleanup old events: %w", err)

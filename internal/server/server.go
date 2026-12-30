@@ -48,6 +48,7 @@ func New(
 	store *storage.Store, // <-- store para API Key auth
 	quotaSvc *quota.InMemoryQuotaService,
 	dispClient *dispatcher.Client, // <-- dispatcher client for webhook count
+	relayNotifier relay.Notifier, // <-- wakes outbox relay after POST /in/{source_id} commit
 	db *sql.DB, // <-- db for webhook handler
 	jwtSecret []byte,
 	apiKeyPepper []byte,
@@ -62,7 +63,7 @@ func New(
 
 	// Initialize relay handler for POST /in/{source_id} endpoint.
 	// RegisterRoutes will be called below.
-	relayHandler := relay.NewRelayHandler(store, dispClient)
+	relayHandler := relay.NewRelayHandler(store, relayNotifier)
 	relayHandler.RegisterRoutes(mux)
 
 	// Quota middleware - enforce request quotas per user plan.
