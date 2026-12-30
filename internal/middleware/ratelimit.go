@@ -112,18 +112,56 @@ type KeyFunc func(*http.Request) string
 // prefix so a single client cannot bypass limits by rotating through its
 // own range (a /64 contains billions of addresses).
 //
-// X-Forwarded-For is deliberately ignored: without a trusted reverse proxy
-// in front, the header is spoofable by the client.
+// X-Forwarded-For is trusted only when the immediate peer (r.RemoteAddr)
+// is a loopback address (127.0.0.1 / ::1), matching the local reverse
+// proxy that overwrites X-Forwarded-For with the real TCP peer IP.
+// Non-loopback peers cannot spoof X-Forwarded-For, and X-Real-IP is
+// always ignored.
 func IPKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		host = r.RemoteAddr
+		host = strings.TrimSpace(r.RemoteAddr)
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	remoteIP := parseIP(host)
+	if remoteIP == nil {
 		return host
 	}
-	return normalizeIP(ip)
+	if remoteIP.IsLoopback() {
+		if forwardedIP := extractForwardedIP(r); forwardedIP != nil {
+			return normalizeIP(forwardedIP)
+		}
+	}
+	return normalizeIP(remoteIP)
+}
+
+// extractForwardedIP parses the client IP from X-Forwarded-For. If multiple
+// values exist, it inspects the rightmost entry (the hop written by the
+// trusted reverse proxy). Returns nil when missing or invalid.
+func extractForwardedIP(r *http.Request) net.IP {
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
+		return nil
+	}
+	raw := vals[len(vals)-1]
+	if idx := strings.LastIndex(raw, ","); idx >= 0 {
+		raw = raw[idx+1:]
+	}
+	return parseIP(raw)
+}
+
+// parseIP parses an IP string after trimming whitespace and stripping an
+// optional port or IPv6 brackets.
+func parseIP(raw string) net.IP {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
+	}
+	return net.ParseIP(s)
 }
 
 // normalizeIP returns a string form of the IP suitable for use as a

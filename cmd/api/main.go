@@ -43,15 +43,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Rate limits: three buckets, all must pass.
+	// Rate limits: auth and webhook relay buckets.
 	//
 	//   loginIP      — 10/min per client IP (normalized to /64 for IPv6)
 	//   registerIP   — 5/min per client IP
 	//   email        — 10/min per email address, applies to login and register
+	//   relayIP      — 120/min (2/s) per client IP on POST /in/{source_id}
+	//   relaySource  — 60/min (1/s) per source_id on POST /in/{source_id}
 	//
 	// The email bucket is what closes the door on credential stuffing from
 	// a rotating IP pool: even if the attacker rotates IPs, the target
 	// account still gets 10 attempts per minute.
+	// Similarly, relayIP caps single-origin floods while allowing legitimate
+	// webhook provider bursts, and relaySource caps distributed floods
+	// targeting a single webhook source.
 	loginLimiter := middleware.NewLimiter(10, 10.0/60.0)
 	loginLimiter.StartCleaner(ctx)
 
@@ -60,6 +65,12 @@ func main() {
 
 	emailLimiter := middleware.NewLimiter(10, 10.0/60.0)
 	emailLimiter.StartCleaner(ctx)
+
+	relayIPLimiter := middleware.NewLimiter(120, 120.0/60.0)
+	relayIPLimiter.StartCleaner(ctx)
+
+	relaySourceLimiter := middleware.NewLimiter(60, 60.0/60.0)
+	relaySourceLimiter.StartCleaner(ctx)
 
 	dispClient := dispatcher.NewClient(cfg.DispatcherURL, cfg.IngestToken)
 	defer dispClient.Close()
@@ -131,6 +142,8 @@ func main() {
 		loginLimiter,
 		registerLimiter,
 		emailLimiter,
+		relayIPLimiter,
+		relaySourceLimiter,
 		slog.Default(),
 	)
 	if err := srv.Run(ctx); err != nil {

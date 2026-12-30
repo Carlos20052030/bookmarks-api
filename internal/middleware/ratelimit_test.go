@@ -109,12 +109,117 @@ func TestIPKey_ExtractsHost(t *testing.T) {
 	}
 }
 
-func TestIPKey_IgnoresXForwardedFor(t *testing.T) {
+func TestIPKey_IgnoresXForwardedForFromUntrustedRemote(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:54321"
 	req.Header.Set("X-Forwarded-For", "10.0.0.1")
 	if got := IPKey(req); got != "192.0.2.1" {
-		t.Fatalf("IPKey trusted X-Forwarded-For: got %q", got)
+		t.Fatalf("IPKey trusted X-Forwarded-For from non-loopback peer: got %q", got)
+	}
+}
+
+func TestIPKey_TrustsXForwardedForFromLoopback(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       string
+	}{
+		{
+			name:       "ipv4 loopback with ipv4 xff",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "203.0.113.10",
+			want:       "203.0.113.10",
+		},
+		{
+			name:       "ipv6 loopback with ipv4 xff",
+			remoteAddr: "[::1]:45678",
+			xff:        "203.0.113.20",
+			want:       "203.0.113.20",
+		},
+		{
+			name:       "loopback trims whitespace and strips port",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "  203.0.113.30:54321  ",
+			want:       "203.0.113.30",
+		},
+		{
+			name:       "loopback normalizes ipv6 xff to /64",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "2001:db8:abcd:1234::ffff",
+			want:       "2001:db8:abcd:1234::",
+		},
+		{
+			name:       "ipv6 loopback normalizes bracketed ipv6 xff with port to /64",
+			remoteAddr: "[::1]:45678",
+			xff:        "[2001:db8:abcd:1234::42]:443",
+			want:       "2001:db8:abcd:1234::",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header.Set("X-Forwarded-For", tc.xff)
+			if got := IPKey(req); got != tc.want {
+				t.Fatalf("IPKey() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIPKey_IgnoresXRealIPFromLoopback(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:45678"
+	req.Header.Set("X-Real-IP", "198.51.100.99")
+	if got := IPKey(req); got != "127.0.0.1" {
+		t.Fatalf("IPKey trusted X-Real-IP: got %q, want 127.0.0.1", got)
+	}
+}
+
+func TestIPKey_LoopbackFallsBackOnInvalidOrEmptyXFF(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       string
+	}{
+		{
+			name:       "empty xff falls back to ipv4 loopback",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "",
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "whitespace xff falls back to ipv4 loopback",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "   ",
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "invalid xff falls back to ipv4 loopback",
+			remoteAddr: "127.0.0.1:45678",
+			xff:        "not-an-ip",
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "invalid xff falls back to ipv6 loopback normalized",
+			remoteAddr: "[::1]:45678",
+			xff:        "garbage",
+			want:       "::",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header.Set("X-Forwarded-For", tc.xff)
+			if got := IPKey(req); got != tc.want {
+				t.Fatalf("IPKey() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

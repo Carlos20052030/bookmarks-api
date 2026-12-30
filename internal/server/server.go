@@ -55,16 +55,17 @@ func New(
 	loginLimiter *middleware.Limiter,
 	registerLimiter *middleware.Limiter,
 	emailLimiter *middleware.Limiter,
+	relayIPLimiter *middleware.Limiter,
+	relaySourceLimiter *middleware.Limiter,
 	logger *slog.Logger,
 ) *Server {
 	mux := http.NewServeMux()
 	requireAuth := middleware.Auth(jwtSecret, logger)
 	requireAuthOrAPIKey := middleware.AuthOrAPIKey(jwtSecret, apiKeyPepper, store, logger)
 
-	// Initialize relay handler for POST /in/{source_id} endpoint.
-	// RegisterRoutes will be called below.
+	// Public: webhook relay ingest (rate limited by client IP and source_id).
 	relayHandler := relay.NewRelayHandler(store, relayNotifier)
-	relayHandler.RegisterRoutes(mux)
+	registerRelayRoute(mux, relayHandler, relayIPLimiter, relaySourceLimiter)
 
 	// Quota middleware - enforce request quotas per user plan.
 	// Adapts the store's GetUserBillingInfo to the middleware billingInfoGetter interface.
@@ -203,4 +204,23 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func registerRelayRoute(
+	mux *http.ServeMux,
+	h http.Handler,
+	ipLimiter *middleware.Limiter,
+	sourceLimiter *middleware.Limiter,
+) {
+	rateLimitRelayIP := middleware.RateLimit(ipLimiter, middleware.IPKey)
+	rateLimitRelaySource := middleware.RateLimit(sourceLimiter, sourceIDKey)
+	mux.Handle("POST /in/{source_id}", rateLimitRelayIP(rateLimitRelaySource(h)))
+}
+
+func sourceIDKey(r *http.Request) string {
+	sourceID := r.PathValue("source_id")
+	if sourceID == "" {
+		return ""
+	}
+	return "source:" + sourceID
 }
