@@ -1,16 +1,21 @@
 package server
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
+	"github.com/Carlos20052030/bookmarks-api/internal/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/handler"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
+	"github.com/google/uuid"
 )
 
 func TestSourceIDKey(t *testing.T) {
@@ -123,6 +128,7 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 			&handler.TagHandler{},
 			&handler.APIKeyHandler{},
 			&handler.ContactHandler{},
+			&handler.WebhookSourceHandler{},
 			nil,
 			nil,
 			nil,
@@ -189,6 +195,7 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 			&handler.TagHandler{},
 			&handler.APIKeyHandler{},
 			&handler.ContactHandler{},
+			&handler.WebhookSourceHandler{},
 			nil,
 			nil,
 			nil,
@@ -209,6 +216,96 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 		req.Header.Set("X-Forwarded-For", "203.0.113.77")
 		if got := middleware.IPKey(req); got != "203.0.113.77" {
 			t.Fatalf("IPKey() = %q, want %q", got, "203.0.113.77")
+		}
+	})
+}
+
+type stubWebhookSourceStore struct{}
+
+func (stubWebhookSourceStore) CreateWebhookSource(_ context.Context, userID uuid.UUID, name string) (domain.WebhookSource, error) {
+	return domain.WebhookSource{ID: uuid.New(), UserID: userID, SourceID: "src_test", Name: name, IngestPath: "/in/src_test"}, nil
+}
+
+func (stubWebhookSourceStore) ListWebhookSources(_ context.Context, _ uuid.UUID) ([]domain.WebhookSource, error) {
+	return make([]domain.WebhookSource, 0), nil
+}
+
+func (stubWebhookSourceStore) UpdateWebhookSourceName(_ context.Context, id, userID uuid.UUID, name string) (domain.WebhookSource, error) {
+	return domain.WebhookSource{ID: id, UserID: userID, SourceID: "src_test", Name: name, IngestPath: "/in/src_test"}, nil
+}
+
+func (stubWebhookSourceStore) DeleteWebhookSource(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+
+func TestServerNew_WiresWebhookSourcesRoutes(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	jwtSecret := []byte("test-secret-at-least-32-bytes-long!!")
+	noopLimiter := middleware.NewLimiter(10, 1)
+
+	srv := New(
+		config.ServerConfig{Port: 0},
+		&handler.AuthHandler{},
+		&handler.BookmarkHandler{},
+		&handler.TagHandler{},
+		&handler.APIKeyHandler{},
+		&handler.ContactHandler{},
+		handler.NewWebhookSourceHandler(stubWebhookSourceStore{}, logger),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		jwtSecret,
+		[]byte("pepper"),
+		noopLimiter,
+		noopLimiter,
+		noopLimiter,
+		noopLimiter,
+		noopLimiter,
+		logger,
+	)
+
+	validID := uuid.New().String()
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/webhook-sources"},
+		{http.MethodGet, "/webhook-sources"},
+		{http.MethodPatch, "/webhook-sources/" + validID},
+		{http.MethodDelete, "/webhook-sources/" + validID},
+	}
+
+	for _, rt := range routes {
+		t.Run("requires JWT on "+rt.method+" "+rt.path, func(t *testing.T) {
+			req := httptest.NewRequest(rt.method, rt.path, nil)
+			req.Header.Set("X-API-Key", "nuntix_live_ignored_for_jwt_only_route")
+			rec := httptest.NewRecorder()
+			srv.http.Handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401; body = %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("allows valid JWT without quota middleware", func(t *testing.T) {
+		token, err := auth.IssueAccessToken(uuid.New(), jwtSecret)
+		if err != nil {
+			t.Fatalf("issue token: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/webhook-sources", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.http.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+		}
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"sources":[]}` {
+			t.Fatalf("body = %s, want %s", got, `{"sources":[]}`)
 		}
 	})
 }

@@ -120,6 +120,9 @@ func main() {
 	// Initialize Contact handler
 	contactHandler := handler.NewContactHandler(emailClient, slog.Default())
 
+	// Initialize Webhook Sources handler
+	webhookSourceHandler := handler.NewWebhookSourceHandler(store, slog.Default())
+
 	// Initialize quota service for billing
 	quotaSvc := quota.NewInMemoryQuotaService()
 
@@ -132,12 +135,13 @@ func main() {
 		bookmarkHandler,
 		tagHandler,
 		apiKeyHandler,
-		contactHandler, // Pass the contact handler to the server
-		store,          // Pass store for API Key auth
-		quotaSvc,       // Pass quota service for billing
-		dispClient,     // Pass dispatcher client for webhook count
-		outboxRelay,    // Pass outbox relay notifier for POST /in/{source_id}
-		db,             // Pass db for webhook handler
+		contactHandler,       // Pass the contact handler to the server
+		webhookSourceHandler, // Pass the webhook source handler to the server
+		store,                // Pass store for API Key auth
+		quotaSvc,             // Pass quota service for billing
+		dispClient,           // Pass dispatcher client for webhook count
+		outboxRelay,          // Pass outbox relay notifier for POST /in/{source_id}
+		db,                   // Pass db for webhook handler
 		cfg.JWT.Secret,
 		cfg.APIKeyPepper,
 		loginLimiter,

@@ -45,6 +45,7 @@ func New(
 	tagH *handler.TagHandler,
 	apiKeyH *handler.APIKeyHandler,
 	contactH *handler.ContactHandler,
+	webhookSourceH *handler.WebhookSourceHandler,
 	store *storage.Store, // <-- store para API Key auth
 	quotaSvc *quota.InMemoryQuotaService,
 	dispClient *dispatcher.Client, // <-- dispatcher client for webhook count
@@ -131,6 +132,12 @@ func New(
 	mux.Handle("POST /api-keys", requireAuth(http.HandlerFunc(apiKeyH.Create)))
 	mux.Handle("GET /api-keys", requireAuth(http.HandlerFunc(apiKeyH.List)))
 	mux.Handle("DELETE /api-keys/{id}", requireAuth(http.HandlerFunc(apiKeyH.Revoke)))
+
+	// Protected: webhook sources (JWT only, no request quota middleware).
+	mux.Handle("POST /webhook-sources", requireAuth(http.HandlerFunc(webhookSourceH.Create)))
+	mux.Handle("GET /webhook-sources", requireAuth(http.HandlerFunc(webhookSourceH.List)))
+	mux.Handle("PATCH /webhook-sources/{id}", requireAuth(http.HandlerFunc(webhookSourceH.UpdateName)))
+	mux.Handle("DELETE /webhook-sources/{id}", requireAuth(http.HandlerFunc(webhookSourceH.Delete)))
 
 	// Billing routes
 	usageHandler := usage.NewHandler(quotaSvc, store)
