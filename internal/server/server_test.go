@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
@@ -136,6 +137,7 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 			nil,
 			[]byte("jwt-secret"),
 			[]byte("pepper"),
+			nil,
 			noopLimiter,
 			noopLimiter,
 			noopLimiter,
@@ -203,6 +205,7 @@ func TestServerNew_WiresRelayRateLimits(t *testing.T) {
 			nil,
 			[]byte("jwt-secret"),
 			[]byte("pepper"),
+			nil,
 			noopLimiter,
 			noopLimiter,
 			noopLimiter,
@@ -238,10 +241,22 @@ func (stubWebhookSourceStore) DeleteWebhookSource(_ context.Context, _, _ uuid.U
 	return nil
 }
 
+func (stubWebhookSourceStore) SetWebhookSourceSecret(_ context.Context, _, _ string, _ []byte, _ int16) (time.Time, error) {
+	return time.Now().UTC(), nil
+}
+
+func (stubWebhookSourceStore) ClearWebhookSourceSecret(_ context.Context, _, _ string) error {
+	return nil
+}
+
 func TestServerNew_WiresWebhookSourcesRoutes(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	jwtSecret := []byte("test-secret-at-least-32-bytes-long!!")
 	noopLimiter := middleware.NewLimiter(10, 1)
+	box, err := auth.NewWebhookSecretBox("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("NewWebhookSecretBox: %v", err)
+	}
 
 	srv := New(
 		config.ServerConfig{Port: 0},
@@ -258,6 +273,7 @@ func TestServerNew_WiresWebhookSourcesRoutes(t *testing.T) {
 		nil,
 		jwtSecret,
 		[]byte("pepper"),
+		box,
 		noopLimiter,
 		noopLimiter,
 		noopLimiter,
@@ -275,6 +291,8 @@ func TestServerNew_WiresWebhookSourcesRoutes(t *testing.T) {
 		{http.MethodGet, "/webhook-sources"},
 		{http.MethodPatch, "/webhook-sources/" + validID},
 		{http.MethodDelete, "/webhook-sources/" + validID},
+		{http.MethodPost, "/webhook-sources/" + validID + "/secret"},
+		{http.MethodDelete, "/webhook-sources/" + validID + "/secret"},
 	}
 
 	for _, rt := range routes {
@@ -306,6 +324,29 @@ func TestServerNew_WiresWebhookSourcesRoutes(t *testing.T) {
 		}
 		if got := strings.TrimSpace(rec.Body.String()); got != `{"sources":[]}` {
 			t.Fatalf("body = %s, want %s", got, `{"sources":[]}`)
+		}
+	})
+
+	t.Run("wires secretBox to POST and DELETE /webhook-sources/{id}/secret", func(t *testing.T) {
+		token, err := auth.IssueAccessToken(uuid.New(), jwtSecret)
+		if err != nil {
+			t.Fatalf("issue token: %v", err)
+		}
+
+		postReq := httptest.NewRequest(http.MethodPost, "/webhook-sources/"+validID+"/secret", nil)
+		postReq.Header.Set("Authorization", "Bearer "+token)
+		postRec := httptest.NewRecorder()
+		srv.http.Handler.ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusOK {
+			t.Fatalf("POST secret status = %d, want 200; body = %s", postRec.Code, postRec.Body.String())
+		}
+
+		delReq := httptest.NewRequest(http.MethodDelete, "/webhook-sources/"+validID+"/secret", nil)
+		delReq.Header.Set("Authorization", "Bearer "+token)
+		delRec := httptest.NewRecorder()
+		srv.http.Handler.ServeHTTP(delRec, delReq)
+		if delRec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE secret status = %d, want 204; body = %s", delRec.Code, delRec.Body.String())
 		}
 	})
 }

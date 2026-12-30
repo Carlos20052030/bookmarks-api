@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/quota"
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
 	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
@@ -120,8 +121,23 @@ func main() {
 	// Initialize Contact handler
 	contactHandler := handler.NewContactHandler(emailClient, slog.Default())
 
+	// Initialize optional webhook signing secret cipher.
+	var secretBox *auth.WebhookSecretBox
+	if cfg.WebhookSecretKey == "" {
+		slog.Warn("WEBHOOK_SECRET_KEY not configured; webhook source signing secret management is disabled")
+	} else {
+		secretBox, err = auth.NewWebhookSecretBox(cfg.WebhookSecretKey)
+		if err != nil {
+			slog.Error("init webhook secret box", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	// Initialize Webhook Sources handler
 	webhookSourceHandler := handler.NewWebhookSourceHandler(store, slog.Default())
+	if secretBox != nil {
+		webhookSourceHandler.WithSecretCipher(secretBox)
+	}
 
 	// Initialize quota service for billing
 	quotaSvc := quota.NewInMemoryQuotaService()
@@ -144,6 +160,7 @@ func main() {
 		db,                   // Pass db for webhook handler
 		cfg.JWT.Secret,
 		cfg.APIKeyPepper,
+		secretBox,
 		loginLimiter,
 		registerLimiter,
 		emailLimiter,

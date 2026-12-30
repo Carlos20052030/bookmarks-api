@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/checkout"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/billing/portal"
@@ -53,6 +54,7 @@ func New(
 	db *sql.DB, // <-- db for webhook handler
 	jwtSecret []byte,
 	apiKeyPepper []byte,
+	secretBox *auth.WebhookSecretBox,
 	loginLimiter *middleware.Limiter,
 	registerLimiter *middleware.Limiter,
 	emailLimiter *middleware.Limiter,
@@ -70,7 +72,14 @@ func New(
 
 	// Public: webhook relay ingest (rate limited by client IP and source_id).
 	relayHandler := relay.NewRelayHandler(store, relayNotifier)
+	if secretBox != nil {
+		relayHandler.WithSecretCipher(secretBox)
+	}
 	registerRelayRoute(mux, relayHandler, relayIPLimiter, relaySourceLimiter)
+
+	if secretBox != nil && webhookSourceH != nil {
+		webhookSourceH.WithSecretCipher(secretBox)
+	}
 
 	// Quota middleware - enforce request quotas per user plan.
 	// Adapts the store's GetUserBillingInfo to the middleware billingInfoGetter interface.
@@ -138,6 +147,8 @@ func New(
 	mux.Handle("GET /webhook-sources", requireAuth(http.HandlerFunc(webhookSourceH.List)))
 	mux.Handle("PATCH /webhook-sources/{id}", requireAuth(http.HandlerFunc(webhookSourceH.UpdateName)))
 	mux.Handle("DELETE /webhook-sources/{id}", requireAuth(http.HandlerFunc(webhookSourceH.Delete)))
+	mux.Handle("POST /webhook-sources/{id}/secret", requireAuth(http.HandlerFunc(webhookSourceH.SetSecret)))
+	mux.Handle("DELETE /webhook-sources/{id}/secret", requireAuth(http.HandlerFunc(webhookSourceH.DeleteSecret)))
 
 	// Billing routes
 	usageHandler := usage.NewHandler(quotaSvc, store)

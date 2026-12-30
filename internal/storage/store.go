@@ -41,6 +41,39 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
+// WebhookSourceIngestInfo holds the minimal webhook source fields needed to
+// authorize and route an incoming POST /in/{source_id} request.
+type WebhookSourceIngestInfo struct {
+	ID                      string
+	UserID                  string
+	SigningSecretCiphertext []byte
+	SigningSecretKeyVersion sql.NullInt16
+}
+
+// ResolveWebhookSourceForIngest looks up routing and optional signing-secret
+// metadata for sourceID. Returns ErrSourceIDNotFound if no row matches.
+func (s *Store) ResolveWebhookSourceForIngest(ctx context.Context, sourceID string) (WebhookSourceIngestInfo, error) {
+	var info WebhookSourceIngestInfo
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id::text, user_id::text, signing_secret_ciphertext, signing_secret_key_version
+		FROM webhook_sources
+		WHERE source_id = $1
+	`, sourceID).Scan(
+		&info.ID,
+		&info.UserID,
+		&info.SigningSecretCiphertext,
+		&info.SigningSecretKeyVersion,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return WebhookSourceIngestInfo{}, ErrSourceIDNotFound
+		}
+		slog.Error("storage: failed to resolve webhook source for ingest", "source_id", sourceID, "err", err)
+		return WebhookSourceIngestInfo{}, fmt.Errorf("resolve webhook source for ingest: %w", err)
+	}
+	return info, nil
+}
+
 // ResolveUserIDBySourceID looks up the user_id associated with the given source_id.
 // The source_id is typically a path parameter from a webhook relay URL.
 // It searches the webhook_sources table for a matching source_id and returns the

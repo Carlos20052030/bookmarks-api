@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -19,7 +20,15 @@ import (
 const (
 	maxBodySize               = 60 << 10 // 60 KiB incoming request body limit
 	maxDispatcherEnvelopeSize = 64 << 10 // 64 KiB webhook-dispatcher POST /events limit
+	webhookSignatureHeader    = "X-Webhook-Signature"
 )
+
+// WebhookSecretDecryptor decrypts webhook source signing secrets for ingest verification.
+type WebhookSecretDecryptor interface {
+	Decrypt(sourceUUID string, ciphertext []byte, keyVersion int16) (string, error)
+}
+
+var _ WebhookSecretDecryptor = (*auth.WebhookSecretBox)(nil)
 
 // relayEvent is the JSON payload received from an external webhook source.
 // user_id is never accepted in the body; it is always resolved from source_id.
@@ -31,8 +40,9 @@ type relayEvent struct {
 
 // RelayHandler handles POST /in/{source_id} webhook relay endpoints.
 type RelayHandler struct {
-	store    *storage.Store
-	notifier Notifier
+	store        *storage.Store
+	notifier     Notifier
+	secretCipher WebhookSecretDecryptor
 }
 
 // NewRelayHandler creates a new RelayHandler. notifier may be nil in tests.
@@ -41,6 +51,17 @@ func NewRelayHandler(store *storage.Store, notifier Notifier) *RelayHandler {
 		store:    store,
 		notifier: notifier,
 	}
+}
+
+// WithSecretCipher configures the cipher used to decrypt webhook source signing secrets.
+// Passing nil (including a typed nil *auth.WebhookSecretBox) leaves decryption disabled.
+func (h *RelayHandler) WithSecretCipher(cipher WebhookSecretDecryptor) *RelayHandler {
+	if box, ok := cipher.(*auth.WebhookSecretBox); ok && box == nil {
+		h.secretCipher = nil
+		return h
+	}
+	h.secretCipher = cipher
+	return h
 }
 
 // RegisterRoutes registers the POST /in/{source_id} route on the given mux.
@@ -65,13 +86,13 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	userID, err := h.store.ResolveUserIDBySourceID(ctx, sourceID)
+	info, err := h.store.ResolveWebhookSourceForIngest(ctx, sourceID)
 	if err != nil {
 		if errors.Is(err, storage.ErrSourceIDNotFound) {
 			middleware.WriteErrorJSON(w, http.StatusNotFound, "source_not_found", "source_id not found")
 			return
 		}
-		slog.Error("relay: failed to resolve user_id from source_id", "source_id", sourceID, "err", err)
+		slog.Error("relay: failed to resolve webhook source from source_id", "source_id", sourceID, "err", err)
 		middleware.WriteErrorJSON(w, http.StatusInternalServerError, "resolve_error", "failed to resolve user_id")
 		return
 	}
@@ -90,6 +111,28 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(bodyBytes) > maxBodySize {
 		middleware.WriteErrorJSON(w, http.StatusRequestEntityTooLarge, "body_too_large", "Payload exceeds maximum size of 60 KiB")
 		return
+	}
+
+	if len(info.SigningSecretCiphertext) > 0 {
+		if h.secretCipher == nil || !info.SigningSecretKeyVersion.Valid {
+			slog.Error("relay: signing secret configured but verification cipher is unavailable", "source_id", sourceID)
+			middleware.WriteErrorJSON(w, http.StatusInternalServerError, "signing_unavailable", "webhook signature verification is unavailable")
+			return
+		}
+		secret, err := h.secretCipher.Decrypt(info.ID, info.SigningSecretCiphertext, info.SigningSecretKeyVersion.Int16)
+		if err != nil {
+			slog.Error("relay: failed to decrypt webhook signing secret", "source_id", sourceID, "err", err)
+			middleware.WriteErrorJSON(w, http.StatusInternalServerError, "signing_unavailable", "webhook signature verification is unavailable")
+			return
+		}
+		if err := auth.VerifyWebhookSignature(secret, bodyBytes, r.Header.Get(webhookSignatureHeader)); err != nil {
+			if errors.Is(err, auth.ErrMissingWebhookSignature) {
+				middleware.WriteErrorJSON(w, http.StatusUnauthorized, "missing_signature", "X-Webhook-Signature header is required")
+				return
+			}
+			middleware.WriteErrorJSON(w, http.StatusUnauthorized, "invalid_signature", "invalid webhook signature")
+			return
+		}
 	}
 
 	var evt relayEvent
@@ -121,7 +164,7 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	envelope := dispatcher.Event{
 		ID:         eventID,
 		Type:       evt.Type,
-		UserID:     userID.String(),
+		UserID:     info.UserID,
 		OccurredAt: occurredAt,
 		Data:       data,
 	}
@@ -146,7 +189,7 @@ func (h *RelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	persistedID, err := h.store.InsertOutboxEvent(ctx, tx, storage.OutboxEventPayload{
 		ID:         eventID,
 		Type:       evt.Type,
-		UserID:     userID.String(),
+		UserID:     info.UserID,
 		OccurredAt: occurredAt,
 		Data:       data,
 	})

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	billingdomain "github.com/Carlos20052030/bookmarks-api/internal/billing/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/domain"
@@ -70,14 +71,19 @@ func (s *Store) CreateWebhookSource(ctx context.Context, userID uuid.UUID, name 
 	const insertQuery = `
 		INSERT INTO webhook_sources (user_id, source_id, name)
 		VALUES ($1, $2, $3)
-		RETURNING id, user_id, source_id, name, created_at, updated_at
+		RETURNING id, user_id, source_id, name, signing_secret_ciphertext IS NOT NULL AS has_secret, signing_secret_updated_at, created_at, updated_at
 	`
 	var src domain.WebhookSource
+	var secretUpdatedAt sql.NullTime
 	err = tx.QueryRowContext(ctx, insertQuery, userID, sourceID, name).Scan(
-		&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.CreatedAt, &src.UpdatedAt,
+		&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.HasSecret, &secretUpdatedAt, &src.CreatedAt, &src.UpdatedAt,
 	)
 	if err != nil {
 		return domain.WebhookSource{}, fmt.Errorf("insert webhook source: %w", err)
+	}
+	if secretUpdatedAt.Valid {
+		t := secretUpdatedAt.Time
+		src.SecretUpdatedAt = &t
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -92,7 +98,7 @@ func (s *Store) CreateWebhookSource(ctx context.Context, userID uuid.UUID, name 
 // The returned slice is always non-nil.
 func (s *Store) ListWebhookSources(ctx context.Context, userID uuid.UUID) ([]domain.WebhookSource, error) {
 	const q = `
-		SELECT id, user_id, source_id, name, created_at, updated_at
+		SELECT id, user_id, source_id, name, signing_secret_ciphertext IS NOT NULL AS has_secret, signing_secret_updated_at, created_at, updated_at
 		FROM webhook_sources
 		WHERE user_id = $1
 		ORDER BY created_at DESC, id DESC
@@ -106,8 +112,13 @@ func (s *Store) ListWebhookSources(ctx context.Context, userID uuid.UUID) ([]dom
 	out := make([]domain.WebhookSource, 0)
 	for rows.Next() {
 		var src domain.WebhookSource
-		if err := rows.Scan(&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.CreatedAt, &src.UpdatedAt); err != nil {
+		var secretUpdatedAt sql.NullTime
+		if err := rows.Scan(&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.HasSecret, &secretUpdatedAt, &src.CreatedAt, &src.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan webhook source: %w", err)
+		}
+		if secretUpdatedAt.Valid {
+			t := secretUpdatedAt.Time
+			src.SecretUpdatedAt = &t
 		}
 		src.IngestPath = webhookIngestPrefix + src.SourceID
 		out = append(out, src)
@@ -125,11 +136,12 @@ func (s *Store) UpdateWebhookSourceName(ctx context.Context, id, userID uuid.UUI
 		UPDATE webhook_sources
 		SET name = $3, updated_at = NOW()
 		WHERE id = $1 AND user_id = $2
-		RETURNING id, user_id, source_id, name, created_at, updated_at
+		RETURNING id, user_id, source_id, name, signing_secret_ciphertext IS NOT NULL AS has_secret, signing_secret_updated_at, created_at, updated_at
 	`
 	var src domain.WebhookSource
+	var secretUpdatedAt sql.NullTime
 	err := s.db.QueryRowContext(ctx, q, id, userID, name).Scan(
-		&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.CreatedAt, &src.UpdatedAt,
+		&src.ID, &src.UserID, &src.SourceID, &src.Name, &src.HasSecret, &secretUpdatedAt, &src.CreatedAt, &src.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -137,8 +149,62 @@ func (s *Store) UpdateWebhookSourceName(ctx context.Context, id, userID uuid.UUI
 		}
 		return domain.WebhookSource{}, fmt.Errorf("update webhook source name: %w", err)
 	}
+	if secretUpdatedAt.Valid {
+		t := secretUpdatedAt.Time
+		src.SecretUpdatedAt = &t
+	}
 	src.IngestPath = webhookIngestPrefix + src.SourceID
 	return src, nil
+}
+
+// SetWebhookSourceSecret stores an encrypted signing secret for a webhook source
+// scoped to userID. Returns ErrNotFound if the source does not exist or belongs
+// to another user.
+func (s *Store) SetWebhookSourceSecret(ctx context.Context, id, userID string, ciphertext []byte, keyVersion int16) (time.Time, error) {
+	const q = `
+		UPDATE webhook_sources
+		SET signing_secret_ciphertext = $3,
+		    signing_secret_key_version = $4,
+		    signing_secret_updated_at = NOW(),
+		    updated_at = NOW()
+		WHERE id = $1 AND user_id = $2
+		RETURNING signing_secret_updated_at
+	`
+	var updatedAt time.Time
+	err := s.db.QueryRowContext(ctx, q, id, userID, ciphertext, keyVersion).Scan(&updatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, ErrNotFound
+		}
+		return time.Time{}, fmt.Errorf("set webhook source secret: %w", err)
+	}
+	return updatedAt, nil
+}
+
+// ClearWebhookSourceSecret removes the signing secret from a webhook source
+// scoped to userID. Returns ErrNotFound if the source does not exist or belongs
+// to another user.
+func (s *Store) ClearWebhookSourceSecret(ctx context.Context, id, userID string) error {
+	const q = `
+		UPDATE webhook_sources
+		SET signing_secret_ciphertext = NULL,
+		    signing_secret_key_version = NULL,
+		    signing_secret_updated_at = NULL,
+		    updated_at = NOW()
+		WHERE id = $1 AND user_id = $2
+	`
+	res, err := s.db.ExecContext(ctx, q, id, userID)
+	if err != nil {
+		return fmt.Errorf("clear webhook source secret: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("clear webhook source secret rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // DeleteWebhookSource hard-deletes a webhook source scoped to userID.

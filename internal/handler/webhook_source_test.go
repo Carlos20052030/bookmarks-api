@@ -7,10 +7,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -18,10 +20,12 @@ import (
 )
 
 type fakeWebhookSourceStore struct {
-	createFn func(ctx context.Context, userID uuid.UUID, name string) (domain.WebhookSource, error)
-	listFn   func(ctx context.Context, userID uuid.UUID) ([]domain.WebhookSource, error)
-	updateFn func(ctx context.Context, id, userID uuid.UUID, name string) (domain.WebhookSource, error)
-	deleteFn func(ctx context.Context, id, userID uuid.UUID) error
+	createFn      func(ctx context.Context, userID uuid.UUID, name string) (domain.WebhookSource, error)
+	listFn        func(ctx context.Context, userID uuid.UUID) ([]domain.WebhookSource, error)
+	updateFn      func(ctx context.Context, id, userID uuid.UUID, name string) (domain.WebhookSource, error)
+	deleteFn      func(ctx context.Context, id, userID uuid.UUID) error
+	setSecretFn   func(ctx context.Context, id, userID string, ciphertext []byte, keyVersion int16) (time.Time, error)
+	clearSecretFn func(ctx context.Context, id, userID string) error
 }
 
 func (f *fakeWebhookSourceStore) CreateWebhookSource(ctx context.Context, userID uuid.UUID, name string) (domain.WebhookSource, error) {
@@ -68,6 +72,20 @@ func (f *fakeWebhookSourceStore) UpdateWebhookSourceName(ctx context.Context, id
 func (f *fakeWebhookSourceStore) DeleteWebhookSource(ctx context.Context, id, userID uuid.UUID) error {
 	if f.deleteFn != nil {
 		return f.deleteFn(ctx, id, userID)
+	}
+	return nil
+}
+
+func (f *fakeWebhookSourceStore) SetWebhookSourceSecret(ctx context.Context, id, userID string, ciphertext []byte, keyVersion int16) (time.Time, error) {
+	if f.setSecretFn != nil {
+		return f.setSecretFn(ctx, id, userID, ciphertext, keyVersion)
+	}
+	return time.Now().UTC(), nil
+}
+
+func (f *fakeWebhookSourceStore) ClearWebhookSourceSecret(ctx context.Context, id, userID string) error {
+	if f.clearSecretFn != nil {
+		return f.clearSecretFn(ctx, id, userID)
 	}
 	return nil
 }
@@ -533,5 +551,296 @@ func TestWebhookSourceDelete_SuccessAndErrors(t *testing.T) {
 			t.Fatalf("status = %d, want 500", rec.Code)
 		}
 		assertErrorCode(t, rec, "internal_error")
+	})
+}
+
+func TestWebhookSourceCreate_UserNotFoundReturns401(t *testing.T) {
+	store := &fakeWebhookSourceStore{
+		createFn: func(_ context.Context, _ uuid.UUID, _ string) (domain.WebhookSource, error) {
+			return domain.WebhookSource{}, storage.ErrNotFound
+		},
+	}
+	h := NewWebhookSourceHandler(store, discardLogger())
+
+	rec := httptest.NewRecorder()
+	h.Create(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources", "", `{"name":"Stripe"}`, uuid.New()))
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body = %s", rec.Code, rec.Body.String())
+	}
+	assertErrorCode(t, rec, "unauthorized")
+	var body errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if body.Message != "user not found" {
+		t.Fatalf("message = %q, want %q", body.Message, "user not found")
+	}
+}
+
+func TestWebhookSourceSetSecret(t *testing.T) {
+	const testKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	box, err := auth.NewWebhookSecretBox(testKeyHex)
+	if err != nil {
+		t.Fatalf("NewWebhookSecretBox: %v", err)
+	}
+	secretPattern := regexp.MustCompile(`^whsec_[0-9a-f]{64}$`)
+	userID := uuid.New()
+	sourceID := uuid.New()
+
+	t.Run("unauthorized", func(t *testing.T) {
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger()).WithSecretCipher(box)
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", uuid.Nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+		assertErrorCode(t, rec, "unauthorized")
+	})
+
+	t.Run("returns 503 when cipher is nil", func(t *testing.T) {
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger())
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", userID))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
+		}
+		assertErrorCode(t, rec, "signing_unavailable")
+	})
+
+	t.Run("returns 503 when typed nil WebhookSecretBox is passed", func(t *testing.T) {
+		var nilBox *auth.WebhookSecretBox
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger()).WithSecretCipher(nilBox)
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", userID))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
+		}
+		assertErrorCode(t, rec, "signing_unavailable")
+	})
+
+	t.Run("invalid uuid returns 400", func(t *testing.T) {
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger()).WithSecretCipher(box)
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/not-a-uuid/secret", "not-a-uuid", "", userID))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+		assertErrorCode(t, rec, "invalid_id")
+	})
+
+	t.Run("not found returns 404", func(t *testing.T) {
+		store := &fakeWebhookSourceStore{
+			setSecretFn: func(_ context.Context, _, _ string, _ []byte, _ int16) (time.Time, error) {
+				return time.Time{}, storage.ErrNotFound
+			},
+		}
+		h := NewWebhookSourceHandler(store, discardLogger()).WithSecretCipher(box)
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", userID))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		assertErrorCode(t, rec, "not_found")
+	})
+
+	t.Run("success returns one-time secret and stores encrypted ciphertext with normalized UUID AAD", func(t *testing.T) {
+		wantUpdatedAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		var gotID, gotUserID string
+		var gotCiphertext []byte
+		var gotKeyVersion int16
+
+		store := &fakeWebhookSourceStore{
+			setSecretFn: func(_ context.Context, id, uid string, ct []byte, kv int16) (time.Time, error) {
+				gotID = id
+				gotUserID = uid
+				gotCiphertext = ct
+				gotKeyVersion = kv
+				return wantUpdatedAt, nil
+			},
+		}
+		h := NewWebhookSourceHandler(store, discardLogger()).WithSecretCipher(box)
+
+		// Pass uppercase UUID in path to confirm normalization to lowercase uuid.String().
+		upperID := strings.ToUpper(sourceID.String())
+		rec := httptest.NewRecorder()
+		h.SetSecret(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources/"+upperID+"/secret", upperID, "", userID))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+		}
+		if gotID != sourceID.String() {
+			t.Fatalf("stored id = %q, want normalized %q", gotID, sourceID.String())
+		}
+		if gotUserID != userID.String() {
+			t.Fatalf("stored userID = %q, want %q", gotUserID, userID.String())
+		}
+		if gotKeyVersion != auth.WebhookSecretKeyVersion {
+			t.Fatalf("keyVersion = %d, want %d", gotKeyVersion, auth.WebhookSecretKeyVersion)
+		}
+
+		var resp struct {
+			Secret          string    `json:"secret"`
+			HasSecret       bool      `json:"has_secret"`
+			SecretUpdatedAt time.Time `json:"secret_updated_at"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if !secretPattern.MatchString(resp.Secret) {
+			t.Fatalf("secret = %q, want match %s", resp.Secret, secretPattern.String())
+		}
+		if !resp.HasSecret {
+			t.Fatal("expected has_secret=true")
+		}
+		if !resp.SecretUpdatedAt.Equal(wantUpdatedAt) {
+			t.Fatalf("secret_updated_at = %v, want %v", resp.SecretUpdatedAt, wantUpdatedAt)
+		}
+
+		decrypted, err := box.Decrypt(sourceID.String(), gotCiphertext, gotKeyVersion)
+		if err != nil {
+			t.Fatalf("Decrypt stored ciphertext: %v", err)
+		}
+		if decrypted != resp.Secret {
+			t.Fatal("decrypted secret does not match response secret")
+		}
+	})
+}
+
+func TestWebhookSourceDeleteSecret(t *testing.T) {
+	userID := uuid.New()
+	sourceID := uuid.New()
+
+	t.Run("unauthorized", func(t *testing.T) {
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger())
+		rec := httptest.NewRecorder()
+		h.DeleteSecret(rec, webhookSourceReq(t, http.MethodDelete, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", uuid.Nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+		assertErrorCode(t, rec, "unauthorized")
+	})
+
+	t.Run("invalid uuid returns 400", func(t *testing.T) {
+		h := NewWebhookSourceHandler(&fakeWebhookSourceStore{}, discardLogger())
+		rec := httptest.NewRecorder()
+		h.DeleteSecret(rec, webhookSourceReq(t, http.MethodDelete, "/webhook-sources/bad/secret", "bad", "", userID))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+		assertErrorCode(t, rec, "invalid_id")
+	})
+
+	t.Run("not found returns 404", func(t *testing.T) {
+		store := &fakeWebhookSourceStore{
+			clearSecretFn: func(_ context.Context, _, _ string) error {
+				return storage.ErrNotFound
+			},
+		}
+		h := NewWebhookSourceHandler(store, discardLogger())
+		rec := httptest.NewRecorder()
+		h.DeleteSecret(rec, webhookSourceReq(t, http.MethodDelete, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", userID))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		assertErrorCode(t, rec, "not_found")
+	})
+
+	t.Run("success returns 204 without body", func(t *testing.T) {
+		var gotID, gotUserID string
+		store := &fakeWebhookSourceStore{
+			clearSecretFn: func(_ context.Context, id, uid string) error {
+				gotID = id
+				gotUserID = uid
+				return nil
+			},
+		}
+		h := NewWebhookSourceHandler(store, discardLogger())
+		rec := httptest.NewRecorder()
+		h.DeleteSecret(rec, webhookSourceReq(t, http.MethodDelete, "/webhook-sources/"+sourceID.String()+"/secret", sourceID.String(), "", userID))
+
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", rec.Code)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("expected empty body, got %q", rec.Body.String())
+		}
+		if gotID != sourceID.String() || gotUserID != userID.String() {
+			t.Fatalf("args = (%q, %q), want (%q, %q)", gotID, gotUserID, sourceID.String(), userID.String())
+		}
+	})
+}
+
+func TestWebhookSourceResponsesNeverExposeSecret(t *testing.T) {
+	now := time.Now().UTC()
+	userID := uuid.New()
+	sourceID := uuid.New()
+	src := domain.WebhookSource{
+		ID:              sourceID,
+		UserID:          userID,
+		SourceID:        "src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Name:            "Stripe",
+		IngestPath:      "/in/src_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		HasSecret:       true,
+		SecretUpdatedAt: &now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	store := &fakeWebhookSourceStore{
+		createFn: func(_ context.Context, _ uuid.UUID, _ string) (domain.WebhookSource, error) { return src, nil },
+		listFn:   func(_ context.Context, _ uuid.UUID) ([]domain.WebhookSource, error) { return []domain.WebhookSource{src}, nil },
+		updateFn: func(_ context.Context, _, _ uuid.UUID, _ string) (domain.WebhookSource, error) { return src, nil },
+	}
+	h := NewWebhookSourceHandler(store, discardLogger())
+
+	checkObj := func(t *testing.T, obj map[string]any) {
+		t.Helper()
+		if _, hasSecretField := obj["secret"]; hasSecretField {
+			t.Fatalf("response must never expose 'secret': %v", obj)
+		}
+		if _, hasCiphertext := obj["signing_secret_ciphertext"]; hasCiphertext {
+			t.Fatalf("response must never expose ciphertext: %v", obj)
+		}
+		if obj["has_secret"] != true {
+			t.Fatalf("has_secret = %v, want true", obj["has_secret"])
+		}
+		if obj["secret_updated_at"] == nil {
+			t.Fatalf("expected secret_updated_at to be present: %v", obj)
+		}
+	}
+
+	t.Run("create", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h.Create(rec, webhookSourceReq(t, http.MethodPost, "/webhook-sources", "", `{"name":"Stripe"}`, userID))
+		var obj map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		checkObj(t, obj)
+	})
+
+	t.Run("list", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h.List(rec, webhookSourceReq(t, http.MethodGet, "/webhook-sources", "", "", userID))
+		var resp struct {
+			Sources []map[string]any `json:"sources"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(resp.Sources) != 1 {
+			t.Fatalf("len = %d, want 1", len(resp.Sources))
+		}
+		checkObj(t, resp.Sources[0])
+	})
+
+	t.Run("update", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h.UpdateName(rec, webhookSourceReq(t, http.MethodPatch, "/webhook-sources/"+sourceID.String(), sourceID.String(), `{"name":"Stripe"}`, userID))
+		var obj map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		checkObj(t, obj)
 	})
 }

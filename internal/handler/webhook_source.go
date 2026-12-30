@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/domain"
 	"github.com/Carlos20052030/bookmarks-api/internal/middleware"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -23,13 +25,24 @@ type WebhookSourceStore interface {
 	ListWebhookSources(ctx context.Context, userID uuid.UUID) ([]domain.WebhookSource, error)
 	UpdateWebhookSourceName(ctx context.Context, id, userID uuid.UUID, name string) (domain.WebhookSource, error)
 	DeleteWebhookSource(ctx context.Context, id, userID uuid.UUID) error
+	SetWebhookSourceSecret(ctx context.Context, id, userID string, ciphertext []byte, keyVersion int16) (time.Time, error)
+	ClearWebhookSourceSecret(ctx context.Context, id, userID string) error
 }
 
-var _ WebhookSourceStore = (*storage.Store)(nil)
+// WebhookSecretCipher encrypts webhook source signing secrets at rest.
+type WebhookSecretCipher interface {
+	Encrypt(sourceUUID, plaintext string) (ciphertext []byte, keyVersion int16, err error)
+}
+
+var (
+	_ WebhookSourceStore  = (*storage.Store)(nil)
+	_ WebhookSecretCipher = (*auth.WebhookSecretBox)(nil)
+)
 
 type WebhookSourceHandler struct {
-	store  WebhookSourceStore
-	logger *slog.Logger
+	store        WebhookSourceStore
+	secretCipher WebhookSecretCipher
+	logger       *slog.Logger
 }
 
 func NewWebhookSourceHandler(store WebhookSourceStore, logger *slog.Logger) *WebhookSourceHandler {
@@ -40,6 +53,17 @@ func NewWebhookSourceHandler(store WebhookSourceStore, logger *slog.Logger) *Web
 		store:  store,
 		logger: logger,
 	}
+}
+
+// WithSecretCipher configures the cipher used to encrypt signing secrets.
+// Passing nil (including a typed nil *auth.WebhookSecretBox) disables secret management.
+func (h *WebhookSourceHandler) WithSecretCipher(cipher WebhookSecretCipher) *WebhookSourceHandler {
+	if box, ok := cipher.(*auth.WebhookSecretBox); ok && box == nil {
+		h.secretCipher = nil
+		return h
+	}
+	h.secretCipher = cipher
+	return h
 }
 
 type webhookSourceNameRequest struct {
@@ -80,6 +104,10 @@ func (h *WebhookSourceHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	src, err := h.store.CreateWebhookSource(r.Context(), userID, name)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "user not found")
+			return
+		}
 		if errors.Is(err, storage.ErrWebhookSourceLimitReached) {
 			writeError(w, http.StatusForbidden, "plan_limit_reached", "Limite de fontes de webhook do plano atingido")
 			return
@@ -173,6 +201,87 @@ func (h *WebhookSourceHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.logger.Error("delete webhook source", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// SetSecret handles POST /webhook-sources/{id}/secret.
+// It generates or rotates the signing secret for the webhook source and returns
+// the plaintext secret once.
+func (h *WebhookSourceHandler) SetSecret(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.UserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
+		return
+	}
+
+	if h.secretCipher == nil {
+		writeError(w, http.StatusServiceUnavailable, "signing_unavailable", "signing secrets are not configured")
+		return
+	}
+
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid source ID")
+		return
+	}
+
+	secret, err := auth.GenerateWebhookSigningSecret()
+	if err != nil {
+		h.logger.Error("generate webhook signing secret", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
+		return
+	}
+
+	normalizedID := id.String()
+	ciphertext, keyVersion, err := h.secretCipher.Encrypt(normalizedID, secret)
+	if err != nil {
+		h.logger.Error("encrypt webhook signing secret", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
+		return
+	}
+
+	updatedAt, err := h.store.SetWebhookSourceSecret(r.Context(), normalizedID, userID.String(), ciphertext, keyVersion)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "")
+			return
+		}
+		h.logger.Error("set webhook source secret", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"secret":            secret,
+		"has_secret":        true,
+		"secret_updated_at": updatedAt,
+	})
+}
+
+// DeleteSecret handles DELETE /webhook-sources/{id}/secret.
+func (h *WebhookSourceHandler) DeleteSecret(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.UserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
+		return
+	}
+
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid source ID")
+		return
+	}
+
+	if err := h.store.ClearWebhookSourceSecret(r.Context(), id.String(), userID.String()); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "")
+			return
+		}
+		h.logger.Error("clear webhook source secret", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "")
 		return
 	}

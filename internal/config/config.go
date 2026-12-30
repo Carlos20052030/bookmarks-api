@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -11,18 +12,20 @@ import (
 )
 
 const (
-	defaultServerPort  = 8080
-	defaultLogLevel    = "info"
-	minJWTSecretLen    = 32
-	minAPIKeyPepperLen = 32
+	defaultServerPort      = 8080
+	defaultLogLevel        = "info"
+	minJWTSecretLen        = 32
+	minAPIKeyPepperLen     = 32
+	webhookSecretKeyBytes  = 32
 )
 
 type Config struct {
-	Server       ServerConfig
-	Database     DatabaseConfig
-	JWT          JWTConfig
-	APIKeyPepper []byte
-	LogLevel     string
+	Server           ServerConfig
+	Database         DatabaseConfig
+	JWT              JWTConfig
+	APIKeyPepper     []byte
+	WebhookSecretKey string
+	LogLevel         string
 
 	DispatcherURL string
 	IngestToken   string
@@ -189,6 +192,25 @@ func Load() (*Config, error) {
 		return nil, errors.New("API_KEY_PEPPER must differ from JWT_SECRET")
 	}
 	cfg.APIKeyPepper = pepperBytes
+
+	webhookSecretKey := os.Getenv("WEBHOOK_SECRET_KEY")
+	if webhookSecretKey != "" {
+		decoded, err := hex.DecodeString(webhookSecretKey)
+		if err != nil {
+			return nil, fmt.Errorf("WEBHOOK_SECRET_KEY is not valid hex: %w", err)
+		}
+		if len(decoded) != webhookSecretKeyBytes {
+			return nil, fmt.Errorf("WEBHOOK_SECRET_KEY must decode to exactly %d bytes", webhookSecretKeyBytes)
+		}
+		keyBytes := []byte(webhookSecretKey)
+		if bytes.Equal(keyBytes, cfg.JWT.Secret) || bytes.Equal(decoded, cfg.JWT.Secret) {
+			return nil, errors.New("WEBHOOK_SECRET_KEY must differ from JWT_SECRET")
+		}
+		if bytes.Equal(keyBytes, cfg.APIKeyPepper) || bytes.Equal(decoded, cfg.APIKeyPepper) {
+			return nil, errors.New("WEBHOOK_SECRET_KEY must differ from API_KEY_PEPPER")
+		}
+		cfg.WebhookSecretKey = webhookSecretKey
+	}
 
 	return cfg, nil
 }

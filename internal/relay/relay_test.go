@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Carlos20052030/bookmarks-api/internal/auth"
 	"github.com/Carlos20052030/bookmarks-api/internal/config"
 	"github.com/Carlos20052030/bookmarks-api/internal/dispatcher"
 	"github.com/Carlos20052030/bookmarks-api/internal/storage"
@@ -1194,4 +1195,250 @@ func TestRelay_PermanentErrorMovesToDLQImmediatelyWithoutFutureBackoff(t *testin
 			}
 		})
 	}
+}
+
+func TestRelayHandler_WebhookSignatureVerification(t *testing.T) {
+	const (
+		validKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		wrongKeyHex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+	box, err := auth.NewWebhookSecretBox(validKeyHex)
+	if err != nil {
+		t.Fatalf("NewWebhookSecretBox(valid): %v", err)
+	}
+	wrongBox, err := auth.NewWebhookSecretBox(wrongKeyHex)
+	if err != nil {
+		t.Fatalf("NewWebhookSecretBox(wrong): %v", err)
+	}
+
+	assertOutboxEmpty := func(t *testing.T) {
+		t.Helper()
+		var count int
+		if err := testDB.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM outbox_events`).Scan(&count); err != nil {
+			t.Fatalf("count outbox_events: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("outbox_events count = %d, want 0", count)
+		}
+	}
+
+	assertJSONErrorCode := func(t *testing.T, rec *httptest.ResponseRecorder, wantCode string) {
+		t.Helper()
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal error body %q: %v", rec.Body.String(), err)
+		}
+		if resp["error"] != wantCode {
+			t.Fatalf("error code = %q, want %q (body=%s)", resp["error"], wantCode, rec.Body.String())
+		}
+	}
+
+	createSignedSource := func(t *testing.T) (sourceID string, secret string, srcUUID string) {
+		t.Helper()
+		ctx := context.Background()
+		u, err := testStore.CreateUser(ctx, fmt.Sprintf("relay-sig-%s@example.com", uuid.NewString()), "hashed-password")
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		src, err := testStore.CreateWebhookSource(ctx, u.ID, "Signed Source")
+		if err != nil {
+			t.Fatalf("CreateWebhookSource: %v", err)
+		}
+		secret, err = auth.GenerateWebhookSigningSecret()
+		if err != nil {
+			t.Fatalf("GenerateWebhookSigningSecret: %v", err)
+		}
+		ct, kv, err := box.Encrypt(src.ID.String(), secret)
+		if err != nil {
+			t.Fatalf("Encrypt: %v", err)
+		}
+		if _, err := testStore.SetWebhookSourceSecret(ctx, src.ID.String(), u.ID.String(), ct, kv); err != nil {
+			t.Fatalf("SetWebhookSourceSecret: %v", err)
+		}
+		return src.SourceID, secret, src.ID.String()
+	}
+
+	t.Run("source without secret still accepts 202 without signature header", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		mustCreateWebhookSource(t, "unsigned-src")
+
+		notifier := &fakeNotifier{}
+		h := NewRelayHandler(testStore, notifier).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/in/unsigned-src", strings.NewReader(`{"type":"ping"}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if notifier.calls.Load() != 1 {
+			t.Errorf("notifier calls = %d, want 1", notifier.calls.Load())
+		}
+	})
+
+	t.Run("signed source accepts valid X-Webhook-Signature", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, secret, _ := createSignedSource(t)
+
+		notifier := &fakeNotifier{}
+		h := NewRelayHandler(testStore, notifier).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		rawBody := `{"type":"invoice.paid","data":{"amount":1990}}`
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(rawBody))
+		req.Header.Set("X-Webhook-Signature", auth.ComputeWebhookSignature(secret, []byte(rawBody)))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if notifier.calls.Load() != 1 {
+			t.Errorf("notifier calls = %d, want 1", notifier.calls.Load())
+		}
+	})
+
+	t.Run("signed source rejects missing signature with 401 missing_signature", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, _, _ := createSignedSource(t)
+
+		notifier := &fakeNotifier{}
+		h := NewRelayHandler(testStore, notifier).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(`{not-even-json`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "missing_signature")
+		if notifier.calls.Load() != 0 {
+			t.Errorf("notifier calls = %d, want 0", notifier.calls.Load())
+		}
+		assertOutboxEmpty(t)
+	})
+
+	t.Run("signed source rejects invalid signature and raw whitespace changes with 401 invalid_signature", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, secret, _ := createSignedSource(t)
+
+		notifier := &fakeNotifier{}
+		h := NewRelayHandler(testStore, notifier).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		signedBody := `{"type":"invoice.paid","data":{"amount":1990}}`
+		differentWhitespaceBody := `{"type": "invoice.paid","data":{"amount":1990}}`
+		sig := auth.ComputeWebhookSignature(secret, []byte(signedBody))
+
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(differentWhitespaceBody))
+		req.Header.Set("X-Webhook-Signature", sig)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "invalid_signature")
+		if notifier.calls.Load() != 0 {
+			t.Errorf("notifier calls = %d, want 0", notifier.calls.Load())
+		}
+		assertOutboxEmpty(t)
+	})
+
+	t.Run("size limit 60 KiB is enforced before signature verification", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, _, _ := createSignedSource(t)
+
+		h := NewRelayHandler(testStore, &fakeNotifier{}).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		oversized := strings.Repeat("a", (60<<10)+1)
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(oversized))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "body_too_large")
+		assertOutboxEmpty(t)
+	})
+
+	t.Run("fail-closed 500 signing_unavailable when cipher is nil", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, secret, _ := createSignedSource(t)
+
+		h := NewRelayHandler(testStore, &fakeNotifier{})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		body := `{"type":"ping"}`
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(body))
+		req.Header.Set("X-Webhook-Signature", auth.ComputeWebhookSignature(secret, []byte(body)))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "signing_unavailable")
+		assertOutboxEmpty(t)
+	})
+
+	t.Run("fail-closed 500 signing_unavailable when decryption key is wrong", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, secret, _ := createSignedSource(t)
+
+		h := NewRelayHandler(testStore, &fakeNotifier{}).WithSecretCipher(wrongBox)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		body := `{"type":"ping"}`
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(body))
+		req.Header.Set("X-Webhook-Signature", auth.ComputeWebhookSignature(secret, []byte(body)))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "signing_unavailable")
+		assertOutboxEmpty(t)
+	})
+
+	t.Run("fail-closed 500 signing_unavailable when key version is NULL", func(t *testing.T) {
+		cleanOutboxAndSources(t)
+		sourceID, secret, srcUUID := createSignedSource(t)
+
+		if _, err := testDB.ExecContext(context.Background(), `
+			UPDATE webhook_sources SET signing_secret_key_version = NULL WHERE id = $1
+		`, srcUUID); err != nil {
+			t.Fatalf("corrupt key_version: %v", err)
+		}
+
+		h := NewRelayHandler(testStore, &fakeNotifier{}).WithSecretCipher(box)
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		body := `{"type":"ping"}`
+		req := httptest.NewRequest(http.MethodPost, "/in/"+sourceID, strings.NewReader(body))
+		req.Header.Set("X-Webhook-Signature", auth.ComputeWebhookSignature(secret, []byte(body)))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertJSONErrorCode(t, rec, "signing_unavailable")
+		assertOutboxEmpty(t)
+	})
 }

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"regexp"
@@ -341,5 +342,150 @@ func TestCreateWebhookSource_ConcurrentFreePlanLimit(t *testing.T) {
 	}
 	if len(sources) != 3 {
 		t.Fatalf("final source count = %d, want 3", len(sources))
+	}
+}
+
+func TestMigration017_WebhookSourceSigningSecretColumnsNullable(t *testing.T) {
+	ctx := context.Background()
+	wantCols := map[string]string{
+		"signing_secret_ciphertext":  "bytea",
+		"signing_secret_key_version": "smallint",
+		"signing_secret_updated_at":  "timestamp with time zone",
+	}
+
+	for col, wantType := range wantCols {
+		var dataType, isNullable string
+		err := testDB.QueryRowContext(ctx, `
+			SELECT data_type, is_nullable
+			FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'webhook_sources'
+			  AND column_name = $1
+		`, col).Scan(&dataType, &isNullable)
+		if err != nil {
+			t.Fatalf("column %s not found: %v", col, err)
+		}
+		if dataType != wantType {
+			t.Errorf("column %s data_type = %q, want %q", col, dataType, wantType)
+		}
+		if isNullable != "YES" {
+			t.Errorf("column %s is_nullable = %q, want YES", col, isNullable)
+		}
+	}
+}
+
+func TestWebhookSourceSecret_SetClearProjectionAndResolveForIngest(t *testing.T) {
+	cleanTables(t)
+	ctx := context.Background()
+	alice := mustCreateUser(t, "ws-sec-alice@example.com")
+	bob := mustCreateUser(t, "ws-sec-bob@example.com")
+
+	src, err := testStore.CreateWebhookSource(ctx, alice.ID, "Stripe")
+	if err != nil {
+		t.Fatalf("CreateWebhookSource: %v", err)
+	}
+	if src.HasSecret {
+		t.Fatal("newly created source should have HasSecret=false")
+	}
+	if src.SecretUpdatedAt != nil {
+		t.Fatalf("newly created source should have SecretUpdatedAt=nil, got %v", *src.SecretUpdatedAt)
+	}
+
+	// Resolve before secret is set.
+	infoBefore, err := testStore.ResolveWebhookSourceForIngest(ctx, src.SourceID)
+	if err != nil {
+		t.Fatalf("ResolveWebhookSourceForIngest(before): %v", err)
+	}
+	if infoBefore.ID != src.ID.String() {
+		t.Errorf("ID = %q, want %q", infoBefore.ID, src.ID.String())
+	}
+	if infoBefore.UserID != alice.ID.String() {
+		t.Errorf("UserID = %q, want %q", infoBefore.UserID, alice.ID.String())
+	}
+	if len(infoBefore.SigningSecretCiphertext) != 0 {
+		t.Errorf("expected empty ciphertext before setting secret, got %d bytes", len(infoBefore.SigningSecretCiphertext))
+	}
+	if infoBefore.SigningSecretKeyVersion.Valid {
+		t.Errorf("expected NULL key version before setting secret, got %d", infoBefore.SigningSecretKeyVersion.Int16)
+	}
+
+	// Set signing secret.
+	ciphertext := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03}
+	updatedAt, err := testStore.SetWebhookSourceSecret(ctx, src.ID.String(), alice.ID.String(), ciphertext, 1)
+	if err != nil {
+		t.Fatalf("SetWebhookSourceSecret: %v", err)
+	}
+	if updatedAt.IsZero() {
+		t.Fatal("expected non-zero secret updated_at")
+	}
+
+	// List projection includes has_secret and secret_updated_at.
+	list, err := testStore.ListWebhookSources(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListWebhookSources: %v", err)
+	}
+	if len(list) != 1 || !list[0].HasSecret || list[0].SecretUpdatedAt == nil {
+		t.Fatalf("unexpected listed source after SetWebhookSourceSecret: %+v", list)
+	}
+
+	// UpdateName preserves secret projection.
+	renamed, err := testStore.UpdateWebhookSourceName(ctx, src.ID, alice.ID, "Stripe Renamed")
+	if err != nil {
+		t.Fatalf("UpdateWebhookSourceName: %v", err)
+	}
+	if !renamed.HasSecret || renamed.SecretUpdatedAt == nil {
+		t.Fatalf("UpdateWebhookSourceName did not project secret state: %+v", renamed)
+	}
+
+	// Resolve after secret is set.
+	infoAfter, err := testStore.ResolveWebhookSourceForIngest(ctx, src.SourceID)
+	if err != nil {
+		t.Fatalf("ResolveWebhookSourceForIngest(after): %v", err)
+	}
+	if !bytes.Equal(infoAfter.SigningSecretCiphertext, ciphertext) {
+		t.Errorf("ciphertext = %x, want %x", infoAfter.SigningSecretCiphertext, ciphertext)
+	}
+	if !infoAfter.SigningSecretKeyVersion.Valid || infoAfter.SigningSecretKeyVersion.Int16 != 1 {
+		t.Errorf("keyVersion = %+v, want valid 1", infoAfter.SigningSecretKeyVersion)
+	}
+
+	// IDOR & NotFound checks on Set and Clear.
+	if _, err := testStore.SetWebhookSourceSecret(ctx, src.ID.String(), bob.ID.String(), []byte{1}, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user SetWebhookSourceSecret: got %v, want ErrNotFound", err)
+	}
+	if _, err := testStore.SetWebhookSourceSecret(ctx, uuid.NewString(), alice.ID.String(), []byte{1}, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing ID SetWebhookSourceSecret: got %v, want ErrNotFound", err)
+	}
+	if err := testStore.ClearWebhookSourceSecret(ctx, src.ID.String(), bob.ID.String()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-user ClearWebhookSourceSecret: got %v, want ErrNotFound", err)
+	}
+	if err := testStore.ClearWebhookSourceSecret(ctx, uuid.NewString(), alice.ID.String()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing ID ClearWebhookSourceSecret: got %v, want ErrNotFound", err)
+	}
+
+	// Clear secret as owner.
+	if err := testStore.ClearWebhookSourceSecret(ctx, src.ID.String(), alice.ID.String()); err != nil {
+		t.Fatalf("ClearWebhookSourceSecret: %v", err)
+	}
+
+	listAfterClear, err := testStore.ListWebhookSources(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListWebhookSources after clear: %v", err)
+	}
+	if len(listAfterClear) != 1 || listAfterClear[0].HasSecret || listAfterClear[0].SecretUpdatedAt != nil {
+		t.Fatalf("expected cleared secret projection, got %+v", listAfterClear)
+	}
+
+	infoCleared, err := testStore.ResolveWebhookSourceForIngest(ctx, src.SourceID)
+	if err != nil {
+		t.Fatalf("ResolveWebhookSourceForIngest(cleared): %v", err)
+	}
+	if len(infoCleared.SigningSecretCiphertext) != 0 || infoCleared.SigningSecretKeyVersion.Valid {
+		t.Fatalf("expected cleared ingest secret info, got %+v", infoCleared)
+	}
+
+	// Unknown source_id returns ErrSourceIDNotFound.
+	if _, err := testStore.ResolveWebhookSourceForIngest(ctx, "src_does_not_exist"); !errors.Is(err, ErrSourceIDNotFound) {
+		t.Fatalf("unknown source_id: got %v, want ErrSourceIDNotFound", err)
 	}
 }
